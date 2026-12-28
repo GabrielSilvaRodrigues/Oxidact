@@ -3,11 +3,19 @@
   let nome = "";
 </>
 
+<db lang="kv" id="carregar" let="nome">
+  GET nome
+</db>
+
 <db lang="kv" id="salvar" mutable>
   SET nome = :nome
 </db>
 
 <main class="cartao">
-  <h1 class="font-bold">{pagina}</h1>
-  <button class="botao mt-4 w-full">Salvar</button>
+  <h1 class="font-bold">Olá, {nome}</h1>
+  <form onsubmit="salvar">
+    <label for="nome">Seu nome</label>
+    <input id="nome" type="text" bind:value="nome" placeholder="Digite seu nome" />
+    <button class="botao mt-4 w-full" type="submit">Salvar</button>
+  </form>
 </main>

@@ -37,17 +37,7 @@ pub fn parse_oml(input: &str) -> Result<OmlFile, String> {
     let mut rest = input;
 
     while !rest.is_empty() {
-        let rust_pos = rest.find("<>");
-        let db_pos = find_db_open(rest);
-        let next = match (rust_pos, db_pos) {
-            (Some(rust), Some(db)) if rust < db => Some((rust, true)),
-            (Some(_), Some(db)) => Some((db, false)),
-            (Some(rust), None) => Some((rust, true)),
-            (None, Some(db)) => Some((db, false)),
-            (None, None) => None,
-        };
-
-        let Some((pos, is_rust)) = next else {
+        let Some((pos, is_rust)) = find_special_construct(rest)? else {
             template.push_str(rest);
             break;
         };
@@ -115,25 +105,40 @@ pub fn parse_oml(input: &str) -> Result<OmlFile, String> {
     })
 }
 
-fn find_db_open(input: &str) -> Option<usize> {
+fn find_special_construct(input: &str) -> Result<Option<(usize, bool)>, String> {
     let mut offset = 0;
-    while let Some(relative) = input[offset..].find("<db") {
+    while let Some(relative) = input[offset..].find('<') {
         let position = offset + relative;
-        let after_name = position + 3;
-        if input[after_name..]
-            .chars()
-            .next()
-            .is_some_and(|ch| ch.is_whitespace() || ch == '>')
-        {
-            return Some(position);
+        let after_open = &input[position + 1..];
+        if after_open.starts_with("!--") {
+            let end = after_open
+                .find("-->")
+                .ok_or_else(|| "Comentário HTML sem fechamento -->".to_string())?;
+            offset = position + 1 + end + 3;
+            continue;
         }
-        offset = after_name;
+        if after_open.starts_with('>') {
+            return Ok(Some((position, true)));
+        }
+        if after_open.starts_with("db")
+            && after_open[2..]
+                .chars()
+                .next()
+                .is_some_and(|ch| ch.is_whitespace() || ch == '>')
+        {
+            return Ok(Some((position, false)));
+        }
+        let end = find_tag_end(after_open)
+            .map(|relative_end| position + 1 + relative_end + 1)
+            .unwrap_or(position + 1);
+        offset = end;
     }
-    None
+    Ok(None)
 }
 
 fn scan_template_tags(template: &str) -> Result<Vec<TagUsage>, String> {
     let mut usages = Vec::new();
+    let mut open_tags = Vec::new();
     let mut rest = template;
     while let Some(open) = rest.find('<') {
         rest = &rest[open + 1..];
@@ -144,10 +149,34 @@ fn scan_template_tags(template: &str) -> Result<Vec<TagUsage>, String> {
             rest = &rest[end + 3..];
             continue;
         }
-        if rest.starts_with('!') || rest.starts_with('?') || rest.starts_with('/') {
+        if rest.starts_with('/') {
             let end = rest
                 .find('>')
                 .ok_or_else(|| "Tag HTML sem fechamento >".to_string())?;
+            let close_name = rest[1..end].trim();
+            if close_name.is_empty()
+                || close_name
+                    .bytes()
+                    .any(|byte| byte.is_ascii_whitespace() || byte == b'/')
+            {
+                return Err(format!("Tag de fechamento inválida: </{close_name}>"));
+            }
+            match open_tags.pop() {
+                Some(open_name) if open_name == close_name => {}
+                Some(open_name) => {
+                    return Err(format!(
+                        "Tag </{close_name}> fecha <{open_name}> fora de ordem"
+                    ))
+                }
+                None => return Err(format!("Tag de fechamento sem abertura: </{close_name}>")),
+            }
+            rest = &rest[end + 1..];
+            continue;
+        }
+        if rest.starts_with('!') || rest.starts_with('?') {
+            let end = rest
+                .find('>')
+                .ok_or_else(|| "Declaração HTML sem fechamento >".to_string())?;
             rest = &rest[end + 1..];
             continue;
         }
@@ -169,22 +198,50 @@ fn scan_template_tags(template: &str) -> Result<Vec<TagUsage>, String> {
                 None => name,
             })
             .collect();
+        let self_closing = tag_content.trim_end().ends_with('/');
+        if !self_closing && !is_void_tag(name) {
+            open_tags.push(name.to_string());
+        }
         usages.push(TagUsage {
             name: name.to_string(),
             attributes,
         });
         rest = &rest[end + 1..];
     }
+    if let Some(name) = open_tags.pop() {
+        return Err(format!("Tag <{name}> sem fechamento"));
+    }
     Ok(usages)
+}
+
+fn is_void_tag(name: &str) -> bool {
+    [
+        "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param",
+        "source", "track", "wbr",
+    ]
+    .contains(&name)
 }
 
 fn find_tag_end(input: &str) -> Option<usize> {
     let mut quote = None;
+    let mut escaped = false;
+    let mut brace_depth = 0usize;
     for (index, ch) in input.char_indices() {
-        match (quote, ch) {
-            (Some(current), next) if current == next => quote = None,
-            (None, '"' | '\'') => quote = Some(ch),
-            (None, '>') => return Some(index),
+        if let Some(current_quote) = quote {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == current_quote {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => quote = Some(ch),
+            '{' => brace_depth += 1,
+            '}' => brace_depth = brace_depth.saturating_sub(1),
+            '>' if brace_depth == 0 => return Some(index),
             _ => {}
         }
     }
@@ -210,20 +267,65 @@ fn parse_attributes(input: &str) -> Result<Vec<(String, Option<String>)>, String
         rest = rest.trim_start();
         if let Some(after_equals) = rest.strip_prefix('=') {
             rest = after_equals.trim_start();
-            let Some(quote @ ('"' | '\'')) = rest.chars().next() else {
-                return Err(format!("Valor do atributo {name} deve estar entre aspas"));
+            let Some(quote_or_brace @ ('"' | '\'' | '{')) = rest.chars().next() else {
+                return Err(format!(
+                    "Valor do atributo {name} deve estar entre aspas ou chaves"
+                ));
             };
-            rest = &rest[quote.len_utf8()..];
-            let end = rest
-                .find(quote)
-                .ok_or_else(|| format!("Atributo {name} sem aspas de fechamento"))?;
-            attrs.push((name.to_string(), Some(rest[..end].to_string())));
-            rest = &rest[end + quote.len_utf8()..];
+            if quote_or_brace == '{' {
+                let end = find_balanced_brace(rest)
+                    .ok_or_else(|| format!("Atributo {name} sem chave de fechamento"))?;
+                attrs.push((name.to_string(), Some(rest[..=end].to_string())));
+                rest = &rest[end + 1..];
+            } else {
+                rest = &rest[quote_or_brace.len_utf8()..];
+                let end = rest
+                    .find(quote_or_brace)
+                    .ok_or_else(|| format!("Atributo {name} sem aspas de fechamento"))?;
+                attrs.push((name.to_string(), Some(rest[..end].to_string())));
+                rest = &rest[end + quote_or_brace.len_utf8()..];
+            }
         } else {
             attrs.push((name.to_string(), None));
         }
+        if attrs[..attrs.len() - 1]
+            .iter()
+            .any(|(previous, _)| previous == name)
+        {
+            return Err(format!("Atributo duplicado: {name}"));
+        }
     }
     Ok(attrs)
+}
+
+fn find_balanced_brace(input: &str) -> Option<usize> {
+    let mut depth = 0;
+    let mut quote = None;
+    let mut escaped = false;
+    for (index, ch) in input.char_indices() {
+        if let Some(current_quote) = quote {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == current_quote {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => quote = Some(ch),
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(index);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 fn attribute_value(attrs: &[(String, Option<String>)], name: &str) -> Option<String> {
@@ -287,5 +389,39 @@ mod tests {
     fn parses_db_without_attributes() {
         let parsed = parse_oml("<db>body</db>").unwrap();
         assert_eq!(parsed.db_blocks[0].body, "body");
+    }
+
+    #[test]
+    fn ignores_directives_inside_html_comments() {
+        let parsed =
+            parse_oml("<!-- <> ignored </> <db lang=\"kv\">ignored</db> --><main>ok</main>")
+                .unwrap();
+        assert!(parsed.rust_blocks.is_empty());
+        assert!(parsed.db_blocks.is_empty());
+        assert_eq!(
+            parsed.template,
+            "<!-- <> ignored </> <db lang=\"kv\">ignored</db> --><main>ok</main>"
+        );
+    }
+
+    #[test]
+    fn validates_template_nesting_and_duplicate_attributes() {
+        assert!(parse_oml("<main><span></main></span>")
+            .unwrap_err()
+            .contains("fora de ordem"));
+        assert!(parse_oml("<main class=\"one\" class=\"two\"></main>")
+            .unwrap_err()
+            .contains("Atributo duplicado"));
+        assert!(parse_oml("<main><br></main>").is_ok());
+    }
+
+    #[test]
+    fn parses_braced_attribute_values() {
+        let parsed =
+            parse_oml(r#"<form onsubmit={save("a > b")}><button>Save</button></form>"#).unwrap();
+        assert!(parsed.tag_usages[0]
+            .attributes
+            .iter()
+            .any(|attribute| attribute == r#"onsubmit={save("a > b")}"#));
     }
 }

@@ -1,3 +1,7 @@
+mod storage;
+
+pub use storage::KvStore;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Px(pub u16);
 
