@@ -1,0 +1,12 @@
+pub const P_2: Style = Style::new().padding(Px(8));
+pub const P_4: Style = Style::new().padding(Px(16));
+pub const MT_4: Style = Style::new().margin_top(Px(16));
+pub const ROUNDED: Style = Style::new().radius(Px(8));
+pub const FLEX: Style = Style::new().flex();
+pub const FLEX_COL: Style = Style::new().column();
+pub const GAP_2: Style = Style::new().gap(Px(8));
+pub const GAP_4: Style = Style::new().gap(Px(16));
+pub const FONT_BOLD: Style = Style::new().bold();
+pub const W_FULL: Style = Style::new().full_width();
+pub const BG_BLUE: Style = Style::new().background(Color::Blue);
+pub const TEXT_WHITE: Style = Style::new().color(Color::White);

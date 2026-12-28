@@ -1,0 +1,8 @@
+[package]
+name = "oxd-cli"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+oxd-codegen = { path = "../oxd-codegen" }
+oxd-parser = { path = "../oxd-parser" }

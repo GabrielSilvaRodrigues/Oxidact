@@ -1,5 +1,15 @@
 [workspace]
-members = ["oxidact-core", "oxidact-macros", "oxidact-cli"]
+members = [
+    "oxidact-core",
+    "oxidact-macros",
+    "oxidact-cli",
+    "crates/oxd-core",
+    "crates/oxd-parser",
+    "crates/oxd-tags",
+    "crates/oxd-std",
+    "crates/oxd-codegen",
+    "crates/oxd-cli",
+]
 
 [package]
 name = "oxidact_app"
@@ -7,7 +17,7 @@ version = "0.1.0"
 edition = "2021"
 
 [lib]
-crate-type = ["cdylib", "rlib"]
+crate-type = ["cdylib", "rlib", "staticlib"]
 
 [dependencies]
 oxidact-core = { path = "./oxidact-core" }
@@ -16,3 +26,8 @@ oxidact-macros = { path = "./oxidact-macros" }
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wasm-bindgen = "0.2"
 web-sys = { version = "0.3", features = ["Window", "Location", "Document", "Element", "Node", "HtmlElement", "console"] }
+
+[package.metadata.android]
+package = "org.oxidact.app"
+apk_name = "oxidact"
+build_targets = ["aarch64-linux-android"]

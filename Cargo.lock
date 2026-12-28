@@ -960,6 +960,39 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxd-cli"
+version = "0.1.0"
+dependencies = [
+ "oxd-codegen",
+ "oxd-parser",
+]
+
+[[package]]
+name = "oxd-codegen"
+version = "0.1.0"
+dependencies = [
+ "oxd-parser",
+ "oxd-std",
+ "oxd-tags",
+]
+
+[[package]]
+name = "oxd-core"
+version = "0.1.0"
+
+[[package]]
+name = "oxd-parser"
+version = "0.1.0"
+
+[[package]]
+name = "oxd-std"
+version = "0.1.0"
+
+[[package]]
+name = "oxd-tags"
+version = "0.1.0"
+
+[[package]]
 name = "oxidact-cli"
 version = "0.1.0"
 

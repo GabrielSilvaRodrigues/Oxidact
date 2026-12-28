@@ -1,0 +1,15 @@
+pub const BOTAO: Style = Style::new()
+    .padding(Px(8))
+    .radius(Px(8))
+    .background(Color::Blue)
+    .color(Color::White)
+    .bold();
+
+pub const BOTAO_DESTAQUE: Style = BOTAO
+    .with_background(Color::Emerald);
+
+pub const CARTAO: Style = Style::new()
+    .padding(Px(16))
+    .flex()
+    .column()
+    .gap(Px(8));

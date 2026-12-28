@@ -1,0 +1,9 @@
+[package]
+name = "oxd-codegen"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+oxd-parser = { path = "../oxd-parser" }
+oxd-std = { path = "../oxd-std" }
+oxd-tags = { path = "../oxd-tags" }

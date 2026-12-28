@@ -3,43 +3,47 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
-// ==============================
-// ENTRY POINT
-// ==============================
 fn main() {
     let args: Vec<String> = env::args().collect();
 
-    if args.len() < 2 {
-        print_help();
-        return;
-    }
-
-    let command = args[1].as_str();
-
-    let result = match command {
-        "doctor" => doctor(),
-        "new" => handle_new(&args),
-        "web" => run_web(),
-        _ => {
-            println!("Comando desconhecido: {}", command);
-            print_help();
-            Ok(())
-        }
-    };
-
-    if let Err(err) = result {
+    if let Err(err) = run(&args) {
         eprintln!("Erro: {}", err);
+        std::process::exit(1);
     }
 }
 
-// ==============================
-// COMMANDS
-// ==============================
+fn run(args: &[String]) -> Result<(), String> {
+    let Some(command) = args.get(1).map(String::as_str) else {
+        print_help();
+        return Ok(());
+    };
+
+    match command {
+        "doctor" => doctor(),
+        "new" => handle_new(args),
+        "build" => {
+            let target = args
+                .get(2)
+                .ok_or_else(|| "Uso: oxidact build <desktop|web|android|ios>".to_string())?;
+            build_target(target)
+        }
+        "web" => run_web(),
+        "help" | "--help" | "-h" => {
+            print_help();
+            Ok(())
+        }
+        _ => Err(format!("Comando desconhecido: {command}")),
+    }
+}
 
 fn doctor() -> Result<(), String> {
-    check_command("cargo", "[ok] cargo");
-    check_command("rustc", "[ok] rustc");
-    check_command("wasm-pack", "[ok] wasm-pack");
+    check_command("cargo", "Rust/Cargo");
+    check_command("rustc", "Rust compiler");
+    check_command("wasm-pack", "Web builds");
+    check_command("cargo-apk", "Android APK builds");
+    if cfg!(target_os = "macos") {
+        check_command("xcrun", "iOS builds");
+    }
     Ok(())
 }
 
@@ -59,30 +63,57 @@ fn handle_new(args: &[String]) -> Result<(), String> {
     }
 }
 
-fn run_web() -> Result<(), String> {
-    let status = if cfg!(target_os = "windows") {
-        Command::new("cmd")
-            .args(["/C", "scripts\\platforms.bat"])
-            .status()
-    } else {
-        Command::new("bash")
-            .arg("scripts/platforms.sh")
-            .status()
-    };
-
-    match status {
-        Ok(s) if s.success() => {
-            println!("[ok] Web iniciado");
-            Ok(())
+fn build_target(target: &str) -> Result<(), String> {
+    match target {
+        "desktop" => run_command("cargo", &["build", "--package", "oxidact_app", "--release"]),
+        "web" => run_command(
+            "wasm-pack",
+            &["build", "--release", "--target", "web", "--out-dir", "pkg"],
+        ),
+        "android" => {
+            check_tool("cargo-apk", "gerar APK")?;
+            run_command("rustup", &["target", "add", "aarch64-linux-android"])?;
+            run_command(
+                "cargo",
+                &["apk", "build", "--package", "oxidact_app", "--release"],
+            )
         }
-        Ok(_) => Err("Script executado com erro".into()),
-        Err(e) => Err(format!("Falha ao executar script: {}", e)),
+        "ios" => build_ios(),
+        _ => Err(format!(
+            "Alvo desconhecido: {target}. Use desktop, web, android ou ios."
+        )),
     }
 }
 
-// ==============================
-// CORE LOGIC
-// ==============================
+fn build_ios() -> Result<(), String> {
+    if !cfg!(target_os = "macos") {
+        return Err("O build iOS requer macOS com Xcode instalado.".into());
+    }
+    check_tool("xcrun", "Xcode")?;
+    run_command("rustup", &["target", "add", "aarch64-apple-ios"])?;
+    run_command(
+        "cargo",
+        &[
+            "build",
+            "--package",
+            "oxidact_app",
+            "--lib",
+            "--release",
+            "--target",
+            "aarch64-apple-ios",
+        ],
+    )?;
+    println!(
+        "Biblioteca iOS gerada em target/aarch64-apple-ios/release/liboxidact_app.a; \
+         vincule-a a um app Xcode para gerar um IPA."
+    );
+    Ok(())
+}
+
+fn run_web() -> Result<(), String> {
+    build_target("web")?;
+    run_command("python3", &["-m", "http.server", "8080"])
+}
 
 fn create_screen(name: &str) -> Result<(), String> {
     let variant = name.trim();
@@ -91,26 +122,17 @@ fn create_screen(name: &str) -> Result<(), String> {
         return Err("Nome da screen nao pode ser vazio".into());
     }
 
-    insert_in_enum(
-        "src/navigation/mod.rs",
-        "Screen",
-        variant,
-    )?;
+    insert_in_enum("src/navigation/mod.rs", "Screen", variant)?;
 
     println!("[ok] Screen '{}' criada com sucesso!", variant);
 
     Ok(())
 }
 
-fn insert_in_enum(
-    file_path: &str,
-    enum_name: &str,
-    new_variant: &str,
-) -> Result<(), String> {
+fn insert_in_enum(file_path: &str, enum_name: &str, new_variant: &str) -> Result<(), String> {
     let path = Path::new(file_path);
 
-    let content = fs::read_to_string(path)
-        .map_err(|e| format!("Erro ao ler arquivo: {}", e))?;
+    let content = fs::read_to_string(path).map_err(|e| format!("Erro ao ler arquivo: {}", e))?;
 
     let enum_start = content
         .find(&format!("enum {}", enum_name))
@@ -136,22 +158,46 @@ fn insert_in_enum(
         &content[insert_pos..]
     );
 
-    fs::write(path, new_content)
-        .map_err(|e| format!("Erro ao escrever arquivo: {}", e))?;
+    fs::write(path, new_content).map_err(|e| format!("Erro ao escrever arquivo: {}", e))?;
 
     Ok(())
 }
 
-// ==============================
-// UTILS
-// ==============================
+fn check_command(cmd: &str, purpose: &str) {
+    match check_tool(cmd, purpose) {
+        Ok(()) => println!("[ok] {cmd} ({purpose})"),
+        Err(_) => println!("[ausente] {cmd} ({purpose})"),
+    }
+}
 
-fn check_command(cmd: &str, label: &str) {
-    let result = Command::new(cmd).arg("--version").output();
+fn check_tool(cmd: &str, purpose: &str) -> Result<(), String> {
+    match Command::new(cmd).arg("--version").output() {
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Err(format!("{cmd} não encontrado; necessário para {purpose}."))
+        }
+        Err(error) => Err(format!("Falha ao verificar {cmd}: {error}")),
+    }
+}
 
-    match result {
-        Ok(_) => println!("{}: OK", label),
-        Err(_) => println!("{}: NÃO ENCONTRADO", label),
+fn run_command(program: &str, args: &[&str]) -> Result<(), String> {
+    let status = Command::new(program).args(args).status().map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            format!("{program} não encontrado. Instale a ferramenta exigida para este alvo.")
+        } else {
+            format!("Falha ao iniciar {program}: {error}")
+        }
+    })?;
+
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "{program} terminou com status {}.",
+            status
+                .code()
+                .map_or_else(|| "desconhecido".to_string(), |code| code.to_string())
+        ))
     }
 }
 
@@ -159,7 +205,30 @@ fn print_help() {
     println!("Oxidact CLI");
     println!();
     println!("Comandos:");
-    println!("  doctor                Verifica dependencias");
-    println!("  new screen <Nome>     Cria uma nova screen");
-    println!("  web                   Inicia ambiente web");
+    println!("  doctor                       Verifica ferramentas instaladas");
+    println!("  new screen <Nome>            Cria uma nova screen");
+    println!("  build <desktop|web|android|ios> Compila para um alvo");
+    println!("  web                          Compila e serve a versao Web em :8080");
+    println!();
+    println!("  Android requer cargo-apk e Android SDK/NDK.");
+    println!("  iOS compila a biblioteca Rust (macOS/Xcode); IPA exige um app Xcode.");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_unknown_build_targets() {
+        assert!(build_target("windows")
+            .unwrap_err()
+            .contains("Alvo desconhecido"));
+    }
+
+    #[test]
+    fn ios_build_is_rejected_off_macos() {
+        if !cfg!(target_os = "macos") {
+            assert!(build_target("ios").unwrap_err().contains("macOS"));
+        }
+    }
 }
