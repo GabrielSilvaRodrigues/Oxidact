@@ -3,7 +3,7 @@ use oxd_parser::{parse_oss, OmlFile, OssSheet};
 pub fn generate_rust(oml: &OmlFile, theme: Option<&OssSheet>) -> Result<String, String> {
     let (default_names, theme_names) = validate_oml(oml, theme)?;
     validate_native_db_support(oml)?;
-    let local_operations = local_kv_operations(oml)?;
+    let local_operations = local_db_operations(oml)?;
 
     let mut out = String::from("// Gerado automaticamente pelo Oxidact.\n");
     out.push_str("use oxd_core::{Color, Px, Style};\n\n");
@@ -38,7 +38,7 @@ pub fn generate_rust(oml: &OmlFile, theme: Option<&OssSheet>) -> Result<String, 
         for (_, statements) in &local_operations {
             for statement in statements {
                 match statement {
-                    KvStatement::Set { key, parameter } => {
+                    DbStatement::Set { key, parameter } => {
                         out.push_str(&format!(
                             "    let __oxd_value_{write_index} = __oxd_state.get({parameter:?}).cloned().unwrap_or_else(|| format!(\"{{}}\", {parameter}));\n"
                         ));
@@ -50,7 +50,7 @@ pub fn generate_rust(oml: &OmlFile, theme: Option<&OssSheet>) -> Result<String, 
                         ));
                         write_index += 1;
                     }
-                    KvStatement::Get { key, variable } => {
+                    DbStatement::Get { key, variable } => {
                         out.push_str(&format!(
                             "    __oxd_state.insert({variable:?}.to_string(), __oxd_store.get({key:?})?.unwrap_or_default());\n"
                         ));
@@ -91,7 +91,7 @@ pub fn generate_rust(oml: &OmlFile, theme: Option<&OssSheet>) -> Result<String, 
 
 pub fn generate_html(oml: &OmlFile, theme: Option<&OssSheet>) -> Result<String, String> {
     let (default_names, theme_names) = validate_oml(oml, theme)?;
-    let local_operations = local_kv_operations(oml)?;
+    let local_operations = local_db_operations(oml)?;
     let template = bind_interpolations(&oml.template);
     let mut css = String::new();
     for class in &oml.class_usages {
@@ -137,7 +137,7 @@ pub fn generate_html(oml: &OmlFile, theme: Option<&OssSheet>) -> Result<String, 
                     .map(|(_, statements)| {
                         statements
                             .iter()
-                            .map(KvStatement::to_json)
+                            .map(DbStatement::to_json)
                             .collect::<Vec<_>>()
                             .join(",")
                     })
@@ -447,12 +447,12 @@ fn validate_native_db_support(oml: &OmlFile) -> Result<(), String> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum KvStatement {
+enum DbStatement {
     Set { key: String, parameter: String },
     Get { key: String, variable: String },
 }
 
-impl KvStatement {
+impl DbStatement {
     fn to_json(&self) -> String {
         match self {
             Self::Set { key, parameter } => format!(
@@ -469,9 +469,9 @@ impl KvStatement {
     }
 }
 
-fn local_kv_operations<'a>(
+fn local_db_operations<'a>(
     oml: &'a OmlFile,
-) -> Result<Vec<(&'a oxd_parser::DbBlock, Vec<KvStatement>)>, String> {
+) -> Result<Vec<(&'a oxd_parser::DbBlock, Vec<DbStatement>)>, String> {
     let mut operations = Vec::new();
     for db in &oml.db_blocks {
         if db.src.is_some() {
@@ -479,12 +479,6 @@ fn local_kv_operations<'a>(
         }
         if db.body.trim().is_empty() {
             continue;
-        }
-        if db.lang != "kv" {
-            return Err(format!(
-                "O armazenamento local Rust suporta apenas lang=\"kv\" (recebido: {:?})",
-                db.lang
-            ));
         }
         let mut statements = Vec::new();
         let mut get_count = 0;
@@ -513,7 +507,7 @@ fn local_kv_operations<'a>(
                         "Identificador inválido na operação SET: {statement:?}"
                     ));
                 }
-                statements.push(KvStatement::Set {
+                statements.push(DbStatement::Set {
                     key: key.to_string(),
                     parameter: parameter.to_string(),
                 });
@@ -534,13 +528,13 @@ fn local_kv_operations<'a>(
                     return Err(format!("Nome inválido em let={variable:?}"));
                 }
                 get_count += 1;
-                statements.push(KvStatement::Get {
+                statements.push(DbStatement::Get {
                     key: key.to_string(),
                     variable: variable.to_string(),
                 });
             } else {
                 return Err(format!(
-                    "Operação KV não suportada: {statement:?}; use SET chave = :parametro ou GET chave"
+                    "Operação local não suportada: {statement:?}; use SET chave = :parametro ou GET chave"
                 ));
             }
         }
@@ -632,11 +626,10 @@ const RUNTIME_SCRIPT: &str = r#"
         const response = await fetch(operation.src, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ id: operation.id, params })
+          body: JSON.stringify({ id: operation.id, lang: operation.lang, params })
         });
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
       } else {
-        if (operation.lang !== "kv") throw new Error("DB local suporta apenas lang=\"kv\"");
         for (const statement of operation.statements) {
           if (statement.op === "get") {
             state[statement.variable] = readLocal(statement.key);
@@ -646,7 +639,7 @@ const RUNTIME_SCRIPT: &str = r#"
             localStorage.setItem(`oxidact:${statement.key}`, JSON.stringify(value));
             state[statement.key] = value;
           } else {
-            throw new Error(`Operação KV desconhecida: ${statement.op}`);
+            throw new Error(`Operação local desconhecida: ${statement.op}`);
           }
         }
       }
@@ -694,6 +687,9 @@ mod tests {
                 .unwrap();
         let generated_html = generate_html(&remote_db, None).unwrap();
         assert!(generated_html.contains("https://api.example.test/users"));
+        assert!(generated_html
+            .contains(r#"JSON.stringify({ id: operation.id, lang: operation.lang, params })"#));
+        assert!(generated_html.contains(r#""lang":"sql""#));
         assert!(generate_rust(&remote_db, None)
             .unwrap_err()
             .contains("apenas no runtime Web"));
@@ -705,7 +701,7 @@ mod tests {
     }
 
     #[test]
-    fn generated_rust_executes_local_kv_set_through_core_store() {
+    fn generated_rust_executes_local_set_through_core_store() {
         let oml = parse_oml(
             r#"
 <> let nome = "Mundo"; </>
@@ -720,7 +716,25 @@ mod tests {
     }
 
     #[test]
-    fn local_kv_get_returns_a_binding_in_rust_and_initializes_web_state() {
+    fn declared_database_languages_share_the_same_local_backend() {
+        for language in ["kv", "sql", "nosql"] {
+            let source = format!(
+                r#"<db lang="{language}" id="load" let="name">GET name</db>
+<db lang="{language}" id="save" mutable>SET name = :name</db>"#
+            );
+            let oml = parse_oml(&source).unwrap();
+            let generated_rust = generate_rust(&oml, None).unwrap();
+            let generated_html = generate_html(&oml, None).unwrap();
+
+            assert!(generated_rust.contains("oxd_core::KvStore::open_default()?"));
+            assert!(generated_rust.contains("__oxd_store.get(\"name\")?"));
+            assert!(generated_rust.contains("__oxd_store.set(\"name\", &__oxd_value_0)?;"));
+            assert!(generated_html.contains(&format!(r#""lang":"{language}""#)));
+        }
+    }
+
+    #[test]
+    fn local_get_returns_a_binding_in_rust_and_initializes_web_state() {
         let oml = parse_oml(
             r#"
 <db lang="kv" id="carregar" let="nome">GET nome</db>
@@ -739,7 +753,7 @@ mod tests {
     }
 
     #[test]
-    fn local_kv_get_requires_a_let_binding() {
+    fn local_get_requires_a_let_binding() {
         let oml = parse_oml(r#"<db lang="kv" id="carregar">GET nome</db>"#).unwrap();
         assert!(generate_html(&oml, None)
             .unwrap_err()
@@ -747,15 +761,15 @@ mod tests {
     }
 
     #[test]
-    fn rejects_native_kv_operations_outside_supported_set_subset() {
+    fn rejects_local_operations_outside_supported_set_subset() {
         let oml = parse_oml(r#"<db lang="kv" id="remover" mutable>DELETE nome</db>"#).unwrap();
         assert!(generate_rust(&oml, None)
             .unwrap_err()
-            .contains("Operação KV não suportada"));
+            .contains("Operação local não suportada"));
     }
 
     #[test]
-    fn native_kv_set_requires_mutable_flag() {
+    fn local_set_requires_mutable_flag() {
         let oml = parse_oml(r#"<db lang="kv" id="salvar">SET nome = :nome</db>"#).unwrap();
         assert!(generate_rust(&oml, None)
             .unwrap_err()
