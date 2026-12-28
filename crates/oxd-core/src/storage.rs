@@ -180,15 +180,6 @@ fn set_private_file_permissions(options: &mut OpenOptions) {
 #[cfg(not(unix))]
 fn set_private_file_permissions(_: &mut OpenOptions) {}
 
-#[cfg(windows)]
-fn replace_file(source: &Path, destination: &Path) -> io::Result<()> {
-    if destination.exists() {
-        fs::remove_file(destination)?;
-    }
-    fs::rename(source, destination)
-}
-
-#[cfg(not(windows))]
 fn replace_file(source: &Path, destination: &Path) -> io::Result<()> {
     fs::rename(source, destination)
 }

@@ -2,6 +2,7 @@ use oxd_parser::{parse_oss, OmlFile, OssSheet};
 
 pub fn generate_rust(oml: &OmlFile, theme: Option<&OssSheet>) -> Result<String, String> {
     let (default_names, theme_names) = validate_oml(oml, theme)?;
+    validate_native_db_support(oml)?;
     let local_operations = local_kv_operations(oml)?;
 
     let mut out = String::from("// Gerado automaticamente pelo Oxidact.\n");
@@ -435,6 +436,16 @@ fn db_attributes(db: &oxd_parser::DbBlock) -> Vec<String> {
     db.attributes.clone()
 }
 
+fn validate_native_db_support(oml: &OmlFile) -> Result<(), String> {
+    if oml.db_blocks.iter().any(|db| db.src.is_some()) {
+        return Err(
+            "O código Rust gerado não executa <db src>; fontes remotas estão disponíveis apenas no runtime Web"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum KvStatement {
     Set { key: String, parameter: String },
@@ -677,12 +688,15 @@ mod tests {
     }
 
     #[test]
-    fn db_src_is_preserved_and_href_is_rejected() {
+    fn remote_db_is_web_only_and_href_is_rejected() {
         let remote_db =
             parse_oml(r#"<db lang="sql" src="https://api.example.test/users">SELECT 1</db>"#)
                 .unwrap();
-        let generated = generate_rust(&remote_db, None).unwrap();
-        assert!(generated.contains(r#"src=Some("https://api.example.test/users")"#));
+        let generated_html = generate_html(&remote_db, None).unwrap();
+        assert!(generated_html.contains("https://api.example.test/users"));
+        assert!(generate_rust(&remote_db, None)
+            .unwrap_err()
+            .contains("apenas no runtime Web"));
 
         let href_db =
             parse_oml(r#"<db lang="sql" href="https://api.example.test/users">SELECT 1</db>"#)

@@ -46,8 +46,7 @@ pub fn parse_oml(input: &str) -> Result<OmlFile, String> {
 
         if is_rust {
             let body_start = &after_open[2..];
-            let end = body_start
-                .find("</>")
+            let end = find_rust_block_end(body_start)
                 .ok_or_else(|| "Bloco Rust <> sem fechamento </>".to_string())?;
             rust_blocks.push(body_start[..end].trim().to_string());
             rest = &body_start[end + 3..];
@@ -57,8 +56,7 @@ pub fn parse_oml(input: &str) -> Result<OmlFile, String> {
                 .ok_or_else(|| "Abertura <db> sem fechamento >".to_string())?;
             let open_tag = &after_open[..tag_end];
             let body_start = &after_open[tag_end + 1..];
-            let end = body_start
-                .find("</db>")
+            let end = find_db_block_end(body_start)
                 .ok_or_else(|| "Bloco <db> sem fechamento </db>".to_string())?;
             let attrs = parse_attributes(open_tag.trim_start_matches("<db").trim())?;
             db_blocks.push(DbBlock {
@@ -103,6 +101,130 @@ pub fn parse_oml(input: &str) -> Result<OmlFile, String> {
         class_usages,
         tag_usages,
     })
+}
+
+fn find_rust_block_end(input: &str) -> Option<usize> {
+    let bytes = input.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index..].starts_with(b"</>") {
+            return Some(index);
+        }
+        if bytes[index..].starts_with(b"//") {
+            index = bytes[index..]
+                .iter()
+                .position(|byte| *byte == b'\n')
+                .map_or(bytes.len(), |offset| index + offset + 1);
+        } else if bytes[index..].starts_with(b"/*") {
+            index = skip_rust_block_comment(bytes, index)?;
+        } else if let Some((quote_end, hashes)) = raw_string_start(bytes, index) {
+            index = skip_raw_string(bytes, quote_end, hashes)?;
+        } else if bytes[index] == b'"' {
+            index = skip_quoted_string(bytes, index, b'"')?;
+        } else {
+            index += char_length(bytes[index]);
+        }
+    }
+    None
+}
+
+fn skip_rust_block_comment(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut depth = 1usize;
+    let mut index = start + 2;
+    while index < bytes.len() {
+        if bytes[index..].starts_with(b"/*") {
+            depth += 1;
+            index += 2;
+        } else if bytes[index..].starts_with(b"*/") {
+            depth -= 1;
+            index += 2;
+            if depth == 0 {
+                return Some(index);
+            }
+        } else {
+            index += char_length(bytes[index]);
+        }
+    }
+    None
+}
+
+fn raw_string_start(bytes: &[u8], index: usize) -> Option<(usize, usize)> {
+    let mut cursor = index;
+    if bytes.get(cursor) == Some(&b'b') {
+        cursor += 1;
+    }
+    if bytes.get(cursor) != Some(&b'r') {
+        return None;
+    }
+    cursor += 1;
+    let hash_start = cursor;
+    while bytes.get(cursor) == Some(&b'#') {
+        cursor += 1;
+    }
+    (bytes.get(cursor) == Some(&b'"')).then_some((cursor, cursor - hash_start))
+}
+
+fn skip_raw_string(bytes: &[u8], quote: usize, hashes: usize) -> Option<usize> {
+    let mut index = quote + 1;
+    while index < bytes.len() {
+        if bytes[index] == b'"'
+            && bytes
+                .get(index + 1..index + 1 + hashes)
+                .is_some_and(|suffix| suffix.iter().all(|byte| *byte == b'#'))
+        {
+            return Some(index + 1 + hashes);
+        }
+        index += char_length(bytes[index]);
+    }
+    None
+}
+
+fn skip_quoted_string(bytes: &[u8], quote: usize, delimiter: u8) -> Option<usize> {
+    let mut index = quote + 1;
+    let mut escaped = false;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        index += char_length(byte);
+        if escaped {
+            escaped = false;
+        } else if byte == b'\\' {
+            escaped = true;
+        } else if byte == delimiter {
+            return Some(index);
+        }
+    }
+    None
+}
+
+fn char_length(first_byte: u8) -> usize {
+    if first_byte < 0x80 {
+        1
+    } else {
+        (first_byte.leading_ones() as usize).min(4)
+    }
+}
+
+fn find_db_block_end(input: &str) -> Option<usize> {
+    let bytes = input.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index..].starts_with(b"</db>") {
+            return Some(index);
+        }
+        if bytes[index..].starts_with(b"--") {
+            index = bytes[index..]
+                .iter()
+                .position(|byte| *byte == b'\n')
+                .map_or(bytes.len(), |offset| index + offset + 1);
+        } else if bytes[index..].starts_with(b"/*") {
+            index = skip_rust_block_comment(bytes, index)?;
+        } else if bytes[index] == b'\'' || bytes[index] == b'"' {
+            index = skip_quoted_string(bytes, index, bytes[index])?;
+        } else {
+            index += char_length(bytes[index]);
+        }
+    }
+    None
 }
 
 fn find_special_construct(input: &str) -> Result<Option<(usize, bool)>, String> {
@@ -386,9 +508,35 @@ mod tests {
     }
 
     #[test]
+    fn ignores_rust_block_end_marker_inside_rust_strings_and_comments() {
+        let input = r####"
+<> let text = "</>";
+   let raw = r###"also </>"###;
+   /* comment </> /* nested </> */ still in comment */
+   // line comment </>
+   let value = 1;
+</>
+<main>ok</main>
+"####;
+        let parsed = parse_oml(input).unwrap();
+        assert_eq!(parsed.rust_blocks.len(), 1);
+        assert!(parsed.rust_blocks[0].contains("let value = 1;"));
+        assert_eq!(parsed.template, "<main>ok</main>");
+    }
+
+    #[test]
     fn parses_db_without_attributes() {
         let parsed = parse_oml("<db>body</db>").unwrap();
         assert_eq!(parsed.db_blocks[0].body, "body");
+    }
+
+    #[test]
+    fn ignores_db_end_marker_inside_quoted_sql_and_comments() {
+        let parsed = parse_oml("<db lang=\"sql\">SELECT '</db>'; -- </db>\nSELECT 1</db>").unwrap();
+        assert_eq!(
+            parsed.db_blocks[0].body,
+            "SELECT '</db>'; -- </db>\nSELECT 1"
+        );
     }
 
     #[test]

@@ -8,11 +8,16 @@ Run the interactive example in a browser:
 cargo run -p oxd-cli -- run example/index.oml example/tema.oss
 ```
 
-Open `http://127.0.0.1:8080` on the same device. The runtime binds to loopback
-only. Form inputs update `{name}` bindings; local `<db lang="kv">` blocks execute
-`SET key = :parameter` statements in browser `localStorage`. Remote blocks with
-`src` send `POST` requests containing `{"id":"...","params":{...}}` and require
-the endpoint to allow browser CORS requests.
+Open the address printed by the CLI. By default, the runtime binds to
+`127.0.0.1:8080`; set `OXIDACT_ADDR`, for example `127.0.0.1:8081`, to change
+it. Binding to a non-loopback address exposes the preview to that network and
+should only be used on trusted networks. The development server handles up to
+eight requests concurrently and applies 10-second socket timeouts; it is not a
+production server. Form inputs update `{name}` bindings; local
+`<db lang="kv">` blocks execute `SET key = :parameter` statements in browser
+`localStorage`. Remote blocks with `src` send `POST` requests containing
+`{"id":"...","params":{...}}` and require the endpoint to allow browser CORS
+requests.
 
 To print generated Rust instead:
 
@@ -22,11 +27,15 @@ cargo run -p oxd-cli -- build example/index.oml example/tema.oss
 
 Generated Rust runs local `lang="kv"` `SET` and `GET` operations through
 `oxd_core::KvStore`; `GET` returns bindings in the `HashMap` returned by
-`render()`. Desktop stores data under the platform user data directory
+`render()`. Rust generation rejects `<db src>` blocks rather than emitting
+remote operations that would not execute; external sources are Web-preview
+only. Desktop stores data under the platform user data directory
 (`XDG_DATA_HOME` on Linux, Application Support on macOS, and `%APPDATA%` on
 Windows); iOS uses the app container under `$HOME/Library/Application Support`.
 Android hosts must set `OXIDACT_DATA_DIR` to the app-private files directory
 before calling `render()`. The Web runtime continues to use browser `localStorage`.
+Storage replacement uses a same-directory rename so a failed update leaves the
+prior value intact.
 Generated Rust currently provides persistence and template/style data only; it
 does not render a native desktop or mobile UI. The `run` command is a browser
 preview, not a WebView-based mobile/desktop runtime.

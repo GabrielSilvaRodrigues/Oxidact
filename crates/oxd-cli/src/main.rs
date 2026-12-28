@@ -3,7 +3,16 @@ use std::{
     io::{BufRead, BufReader, Write},
     net::{TcpListener, TcpStream},
     path::Path,
+    sync::{mpsc, Arc},
 };
+
+struct ConnectionPermit(mpsc::SyncSender<()>);
+
+impl Drop for ConnectionPermit {
+    fn drop(&mut self) {
+        let _ = self.0.send(());
+    }
+}
 
 fn main() {
     if let Err(error) = run() {
@@ -54,15 +63,37 @@ fn load_project(
 }
 
 fn serve(html: &str) -> Result<(), String> {
-    let listener = TcpListener::bind(("127.0.0.1", 8080)).map_err(|error| {
-        format!("Não foi possível iniciar o servidor em 127.0.0.1:8080: {error}")
-    })?;
-    println!("Oxidact runtime em http://127.0.0.1:8080 (Ctrl+C para encerrar)");
+    let address = env::var("OXIDACT_ADDR").unwrap_or_else(|_| "127.0.0.1:8080".to_string());
+    let listener = TcpListener::bind(&address)
+        .map_err(|error| format!("Não foi possível iniciar o servidor em {address}: {error}"))?;
+    println!("Oxidact runtime em http://{address} (Ctrl+C para encerrar)");
+    let html = Arc::<str>::from(html);
+    let (permit_sender, permit_receiver) = mpsc::sync_channel(8);
+    for _ in 0..8 {
+        permit_sender
+            .send(())
+            .map_err(|error| format!("Falha ao iniciar limite de conexões: {error}"))?;
+    }
+
     for incoming in listener.incoming() {
         match incoming {
             Ok(stream) => {
-                if let Err(error) = handle_request(stream, html) {
-                    eprintln!("Erro HTTP: {error}");
+                permit_receiver
+                    .recv()
+                    .map_err(|error| format!("Falha ao aguardar conexão disponível: {error}"))?;
+                let html = Arc::clone(&html);
+                let worker_permit_sender = permit_sender.clone();
+                if let Err(error) = std::thread::Builder::new()
+                    .name("oxidact-http".to_string())
+                    .spawn(move || {
+                        let _permit = ConnectionPermit(worker_permit_sender);
+                        if let Err(error) = handle_request(stream, &html) {
+                            eprintln!("Erro HTTP: {error}");
+                        }
+                    })
+                {
+                    let _ = permit_sender.send(());
+                    return Err(format!("Falha ao iniciar atendente HTTP: {error}"));
                 }
             }
             Err(error) => eprintln!("Falha ao aceitar conexão: {error}"),
@@ -72,6 +103,12 @@ fn serve(html: &str) -> Result<(), String> {
 }
 
 fn handle_request(stream: TcpStream, html: &str) -> Result<(), String> {
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+        .map_err(|error| format!("Falha ao configurar timeout de leitura: {error}"))?;
+    stream
+        .set_write_timeout(Some(std::time::Duration::from_secs(10)))
+        .map_err(|error| format!("Falha ao configurar timeout de escrita: {error}"))?;
     let mut reader = BufReader::new(stream);
     let mut request_line = String::new();
     reader
@@ -131,5 +168,27 @@ mod tests {
 
         assert!(response.starts_with("HTTP/1.1 200 OK"));
         assert!(response.contains("<title>Oxidact test</title>"));
+    }
+
+    #[test]
+    fn responds_with_not_found_for_unknown_paths() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            handle_request(stream, "page").unwrap();
+        });
+
+        let mut client = TcpStream::connect(address).unwrap();
+        client
+            .write_all(b"GET /missing HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .unwrap();
+        let mut response = String::new();
+        BufReader::new(client)
+            .read_to_string(&mut response)
+            .unwrap();
+        server.join().unwrap();
+
+        assert!(response.starts_with("HTTP/1.1 404 Not Found"));
     }
 }
