@@ -1,6 +1,17 @@
 mod storage;
 
-pub use storage::KvStore;
+pub use storage::DocumentStore;
+
+pub trait RemoteDatabase {
+    fn execute(
+        &mut self,
+        source: &str,
+        language: &str,
+        operation_id: Option<&str>,
+        body: &str,
+        parameters: &std::collections::HashMap<String, String>,
+    ) -> std::io::Result<Option<String>>;
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Px(pub u16);

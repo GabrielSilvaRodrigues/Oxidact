@@ -2,7 +2,6 @@ use oxd_parser::{parse_oss, OmlFile, OssSheet};
 
 pub fn generate_rust(oml: &OmlFile, theme: Option<&OssSheet>) -> Result<String, String> {
     let (default_names, theme_names) = validate_oml(oml, theme)?;
-    validate_native_db_support(oml)?;
     let local_operations = local_db_operations(oml)?;
 
     let mut out = String::from("// Gerado automaticamente pelo Oxidact.\n");
@@ -24,51 +23,38 @@ pub fn generate_rust(oml: &OmlFile, theme: Option<&OssSheet>) -> Result<String, 
     out.push_str(
         "pub fn render() -> std::io::Result<std::collections::HashMap<String, String>> {\n",
     );
-    out.push_str("    let mut __oxd_state = std::collections::HashMap::new();\n");
+    out.push_str("    render_with_params(&std::collections::HashMap::new())\n}\n\n");
+    out.push_str("pub fn render_with_params(__oxd_params: &std::collections::HashMap<String, String>) -> std::io::Result<std::collections::HashMap<String, String>> {\n");
+    out.push_str("    render_with_options(__oxd_params, None)\n}\n\n");
+    out.push_str("pub fn render_with_remote(__oxd_params: &std::collections::HashMap<String, String>, __oxd_remote: &mut dyn oxd_core::RemoteDatabase) -> std::io::Result<std::collections::HashMap<String, String>> {\n");
+    out.push_str("    render_with_options(__oxd_params, Some(__oxd_remote))\n}\n\n");
+    out.push_str("fn render_with_options(__oxd_params: &std::collections::HashMap<String, String>, mut __oxd_remote: Option<&mut dyn oxd_core::RemoteDatabase>) -> std::io::Result<std::collections::HashMap<String, String>> {\n");
+    out.push_str("    let mut __oxd_state = __oxd_params.clone();\n");
     for block in &oml.rust_blocks {
         out.push_str("    // --- bloco <> ---\n");
         append_indented(&mut out, block);
     }
-    if local_operations
+    let has_local_operations = local_operations
         .iter()
-        .any(|(_, statements)| !statements.is_empty())
-    {
-        out.push_str("    let mut __oxd_store = oxd_core::KvStore::open_default()?;\n");
-        let mut write_index = 0;
-        for (_, statements) in &local_operations {
+        .any(|(_, statements)| !statements.is_empty());
+    if has_local_operations {
+        out.push_str("    let mut __oxd_store = oxd_core::DocumentStore::open_default()?;\n");
+    }
+    let mut operation_index = 0;
+    let mut remote_index = 0;
+    for db in &oml.db_blocks {
+        if db.src.is_some() {
+            append_remote_rust(&mut out, db, remote_index);
+            remote_index += 1;
+        } else if let Some((_, statements)) = local_operations
+            .iter()
+            .find(|(operation, _)| std::ptr::eq(*operation, db))
+        {
             for statement in statements {
-                match statement {
-                    DbStatement::Set { key, parameter } => {
-                        out.push_str(&format!(
-                            "    let __oxd_value_{write_index} = __oxd_state.get({parameter:?}).cloned().unwrap_or_else(|| format!(\"{{}}\", {parameter}));\n"
-                        ));
-                        out.push_str(&format!(
-                            "    __oxd_store.set({key:?}, &__oxd_value_{write_index})?;\n"
-                        ));
-                        out.push_str(&format!(
-                            "    __oxd_state.insert({key:?}.to_string(), __oxd_value_{write_index});\n"
-                        ));
-                        write_index += 1;
-                    }
-                    DbStatement::Get { key, variable } => {
-                        out.push_str(&format!(
-                            "    __oxd_state.insert({variable:?}.to_string(), __oxd_store.get({key:?})?.unwrap_or_default());\n"
-                        ));
-                    }
-                }
+                statement.append_rust(&mut out, operation_index);
+                operation_index += 1;
             }
         }
-    }
-    for db in &oml.db_blocks {
-        out.push_str(&format!(
-            "    // <db lang={:?} id={:?} let={:?} src={:?} mutable={}>: {}\n",
-            db.lang,
-            db.id,
-            db.let_name,
-            db.src,
-            db.mutable,
-            db.body.replace('\n', " ")
-        ));
     }
     out.push_str("\n    // Estilos resolvidos como valores Rust, sem CSS.\n");
     for (index, class) in oml.class_usages.iter().enumerate() {
@@ -436,38 +422,246 @@ fn db_attributes(db: &oxd_parser::DbBlock) -> Vec<String> {
     db.attributes.clone()
 }
 
-fn validate_native_db_support(oml: &OmlFile) -> Result<(), String> {
-    if oml.db_blocks.iter().any(|db| db.src.is_some()) {
-        return Err(
-            "O código Rust gerado não executa <db src>; fontes remotas estão disponíveis apenas no runtime Web"
-                .to_string(),
-        );
+fn append_remote_rust(out: &mut String, db: &oxd_parser::DbBlock, index: usize) {
+    let source = db.src.as_deref().unwrap_or_default();
+    let operation_id = db
+        .id
+        .as_deref()
+        .map(|value| format!("Some({value:?})"))
+        .unwrap_or_else(|| "None".to_string());
+    out.push_str(&format!(
+        "    let __oxd_remote_{index} = __oxd_remote.as_deref_mut().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::Unsupported, \"remote <db src> requires render_with_remote\"))?;\n"
+    ));
+    out.push_str(&format!(
+        "    let mut __oxd_remote_params_{index} = std::collections::HashMap::new();\n"
+    ));
+    for parameter in referenced_parameters(&db.body) {
+        out.push_str(&format!(
+            "    let _ = __oxd_remote_params_{index}.insert({parameter:?}.to_string(), __oxd_state.get({parameter:?}).cloned().unwrap_or_default());\n"
+        ));
     }
-    Ok(())
+    let remote_call = format!(
+        "__oxd_remote_{index}.execute({source:?}, {:?}, {operation_id}, {:?}, &__oxd_remote_params_{index})?",
+        db.lang, db.body
+    );
+    if let Some(variable) = db.let_name.as_deref() {
+        out.push_str(&format!(
+            "    if let Some(__oxd_remote_result_{index}) = {remote_call} {{ __oxd_state.insert({variable:?}.to_string(), __oxd_remote_result_{index}); }}\n"
+        ));
+    } else {
+        out.push_str(&format!("    let _ = {remote_call};\n"));
+    }
+}
+
+fn referenced_parameters(source: &str) -> Vec<String> {
+    let bytes = source.as_bytes();
+    let mut parameters = Vec::new();
+    let mut index = 0;
+    while index + 1 < bytes.len() {
+        if bytes[index] == b':'
+            && (bytes[index + 1].is_ascii_alphabetic() || bytes[index + 1] == b'_')
+        {
+            let start = index + 1;
+            index = start + 1;
+            while index < bytes.len()
+                && (bytes[index].is_ascii_alphanumeric() || bytes[index] == b'_')
+            {
+                index += 1;
+            }
+            let parameter = &source[start..index];
+            if !parameters.iter().any(|name| name == parameter) {
+                parameters.push(parameter.to_string());
+            }
+        } else {
+            index += 1;
+        }
+    }
+    parameters
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum DbStatement {
-    Set { key: String, parameter: String },
-    Get { key: String, variable: String },
+    Find {
+        collection: String,
+        id: DbValue,
+        variable: String,
+    },
+    Put {
+        collection: String,
+        id: DbValue,
+        document: DbValue,
+    },
+    Insert {
+        collection: String,
+        id: DbValue,
+        document: DbValue,
+    },
+    Update {
+        collection: String,
+        id: DbValue,
+        document: DbValue,
+    },
+    Delete {
+        collection: String,
+        id: DbValue,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DbValue {
+    Parameter(String),
+    Literal(String),
+}
+
+impl DbValue {
+    fn to_json(&self) -> String {
+        match self {
+            Self::Parameter(name) => format!("{{\"parameter\":{}}}", json_string(name)),
+            Self::Literal(value) => format!("{{\"literal\":{}}}", json_string(value)),
+        }
+    }
+
+    fn rust_expression(&self) -> String {
+        match self {
+            Self::Parameter(name) => {
+                format!("__oxd_state.get({name:?}).cloned().unwrap_or_default()")
+            }
+            Self::Literal(value) => format!("{value:?}.to_string()"),
+        }
+    }
 }
 
 impl DbStatement {
     fn to_json(&self) -> String {
         match self {
-            Self::Set { key, parameter } => format!(
-                "{{\"op\":\"set\",\"key\":{},\"parameter\":{}}}",
-                json_string(key),
-                json_string(parameter)
-            ),
-            Self::Get { key, variable } => format!(
-                "{{\"op\":\"get\",\"key\":{},\"variable\":{}}}",
-                json_string(key),
+            Self::Find {
+                collection,
+                id,
+                variable,
+            } => format!(
+                "{{\"op\":\"find\",\"collection\":{},\"id\":{},\"variable\":{}}}",
+                json_string(collection),
+                id.to_json(),
                 json_string(variable)
+            ),
+            Self::Put {
+                collection,
+                id,
+                document,
+            } => format!(
+                "{{\"op\":\"put\",\"collection\":{},\"id\":{},\"document\":{}}}",
+                json_string(collection),
+                id.to_json(),
+                document.to_json()
+            ),
+            Self::Insert {
+                collection,
+                id,
+                document,
+            } => format!(
+                "{{\"op\":\"insert\",\"collection\":{},\"id\":{},\"document\":{}}}",
+                json_string(collection),
+                id.to_json(),
+                document.to_json()
+            ),
+            Self::Update {
+                collection,
+                id,
+                document,
+            } => format!(
+                "{{\"op\":\"update\",\"collection\":{},\"id\":{},\"document\":{}}}",
+                json_string(collection),
+                id.to_json(),
+                document.to_json()
+            ),
+            Self::Delete { collection, id } => format!(
+                "{{\"op\":\"delete\",\"collection\":{},\"id\":{}}}",
+                json_string(collection),
+                id.to_json()
             ),
         }
     }
+
+    fn append_rust(&self, out: &mut String, index: usize) {
+        match self {
+            Self::Find {
+                collection,
+                id,
+                variable,
+            } => {
+                out.push_str(&format!(
+                    "    let __oxd_id_{index} = {};\n",
+                    id.rust_expression()
+                ));
+                out.push_str(&format!(
+                    "    __oxd_state.insert({variable:?}.to_string(), __oxd_store.get({collection:?}, &__oxd_id_{index})?.unwrap_or_default());\n"
+                ));
+            }
+            Self::Put {
+                collection,
+                id,
+                document,
+            } => {
+                out.push_str(&format!(
+                    "    let __oxd_id_{index} = {};\n",
+                    id.rust_expression()
+                ));
+                out.push_str(&format!(
+                    "    let __oxd_document_{index} = {};\n",
+                    document.rust_expression()
+                ));
+                out.push_str(&format!(
+                    "    __oxd_store.put({collection:?}, &__oxd_id_{index}, &__oxd_document_{index})?;\n"
+                ));
+            }
+            Self::Insert {
+                collection,
+                id,
+                document,
+            } => {
+                out.push_str(&format!(
+                    "    let __oxd_id_{index} = {};\n",
+                    id.rust_expression()
+                ));
+                out.push_str(&format!(
+                    "    let __oxd_document_{index} = {};\n",
+                    document.rust_expression()
+                ));
+                out.push_str(&format!(
+                    "    if !__oxd_store.insert({collection:?}, &__oxd_id_{index}, &__oxd_document_{index})? {{ return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, \"document already exists\")); }}\n"
+                ));
+            }
+            Self::Update {
+                collection,
+                id,
+                document,
+            } => {
+                out.push_str(&format!(
+                    "    let __oxd_id_{index} = {};\n",
+                    id.rust_expression()
+                ));
+                out.push_str(&format!(
+                    "    let __oxd_document_{index} = {};\n",
+                    document.rust_expression()
+                ));
+                out.push_str(&format!(
+                    "    if !__oxd_store.update({collection:?}, &__oxd_id_{index}, &__oxd_document_{index})? {{ return Err(std::io::Error::new(std::io::ErrorKind::NotFound, \"document to update was not found\")); }}\n"
+                ));
+            }
+            Self::Delete { collection, id } => {
+                out.push_str(&format!(
+                    "    let __oxd_id_{index} = {};\n",
+                    id.rust_expression()
+                ));
+                out.push_str(&format!(
+                    "    __oxd_store.delete({collection:?}, &__oxd_id_{index})?;\n"
+                ));
+            }
+        }
+    }
 }
+
+const DEFAULT_COLLECTION: &str = "default";
 
 fn local_db_operations<'a>(
     oml: &'a OmlFile,
@@ -480,72 +674,695 @@ fn local_db_operations<'a>(
         if db.body.trim().is_empty() {
             continue;
         }
-        let mut statements = Vec::new();
-        let mut get_count = 0;
-        for statement in db
-            .body
-            .split(';')
-            .map(str::trim)
-            .filter(|line| !line.is_empty())
-        {
-            if let Some(statement) = statement.strip_prefix("SET ") {
-                if !db.mutable {
-                    return Err(format!(
-                        "Bloco <db id={:?}> precisa do atributo mutable para executar SET",
-                        db.id
-                    ));
-                }
-                let (key, parameter) = statement
-                    .split_once('=')
-                    .ok_or_else(|| format!("Operação SET inválida: {statement:?}"))?;
-                let key = key.trim();
-                let parameter = parameter.trim().strip_prefix(':').ok_or_else(|| {
-                    format!("O valor de SET deve ser um parâmetro :nome: {statement:?}")
-                })?;
-                if !is_rust_identifier(key) || !is_rust_identifier(parameter) {
-                    return Err(format!(
-                        "Identificador inválido na operação SET: {statement:?}"
-                    ));
-                }
-                statements.push(DbStatement::Set {
-                    key: key.to_string(),
-                    parameter: parameter.to_string(),
-                });
-            } else if let Some(key) = statement.strip_prefix("GET ") {
-                let key = key.trim();
-                if !is_rust_identifier(key) {
-                    return Err(format!(
-                        "Identificador inválido na operação GET: {statement:?}"
-                    ));
-                }
-                let variable = db.let_name.as_deref().ok_or_else(|| {
-                    format!(
-                        "Bloco <db id={:?}> precisa de let=\"variavel\" para executar GET",
-                        db.id
-                    )
-                })?;
-                if !is_rust_identifier(variable) {
-                    return Err(format!("Nome inválido em let={variable:?}"));
-                }
-                get_count += 1;
-                statements.push(DbStatement::Get {
-                    key: key.to_string(),
-                    variable: variable.to_string(),
-                });
-            } else {
+        let statements = match db.lang.as_str() {
+            "kv" => parse_kv_statements(db)?,
+            "sql" => vec![parse_sql_statement(db)?],
+            "nosql" => vec![parse_nosql_statement(db)?],
+            other => {
                 return Err(format!(
-                    "Operação local não suportada: {statement:?}; use SET chave = :parametro ou GET chave"
-                ));
+                    "lang de <db> não suportado: {other:?}; use kv, sql ou nosql"
+                ))
             }
-        }
-        if get_count > 1 {
-            return Err(
-                "Um bloco <db> só pode conter um GET por causa do único atributo let".to_string(),
-            );
-        }
+        };
         operations.push((db, statements));
     }
     Ok(operations)
+}
+
+fn parse_kv_statements(db: &oxd_parser::DbBlock) -> Result<Vec<DbStatement>, String> {
+    let mut statements = Vec::new();
+    for source in db
+        .body
+        .split(';')
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+    {
+        if let Some(source) = source.strip_prefix("SET ") {
+            require_mutable(db, "SET")?;
+            let (key, value) = source
+                .split_once('=')
+                .ok_or_else(|| format!("Operação SET inválida: {source:?}"))?;
+            let key = key.trim();
+            if key.is_empty() {
+                return Err("A chave de SET não pode estar vazia".to_string());
+            }
+            if !is_rust_identifier(key) {
+                return Err(format!("Chave inválida em SET: {key:?}"));
+            }
+            let value = parse_kv_value(value.trim())?;
+            statements.push(DbStatement::Put {
+                collection: DEFAULT_COLLECTION.to_string(),
+                id: DbValue::Literal(key.to_string()),
+                document: value,
+            });
+        } else if let Some(key) = source.strip_prefix("GET ") {
+            let variable = binding_name(db)?;
+            let key = key.trim();
+            if !is_rust_identifier(key) {
+                return Err(format!("Chave inválida em GET: {key:?}"));
+            }
+            statements.push(DbStatement::Find {
+                collection: DEFAULT_COLLECTION.to_string(),
+                id: DbValue::Literal(key.to_string()),
+                variable,
+            });
+        } else {
+            return Err(format!(
+                "Operação KV inválida: {source:?}; use SET chave = :parametro ou GET chave"
+            ));
+        }
+    }
+    validate_read_count(db, &statements)?;
+    Ok(statements)
+}
+
+fn parse_kv_value(value: &str) -> Result<DbValue, String> {
+    let parameter = value
+        .strip_prefix(':')
+        .ok_or_else(|| format!("O valor deve ser um parâmetro :nome: {value:?}"))?;
+    if !is_rust_identifier(parameter) {
+        return Err(format!("Parâmetro inválido: {value:?}"));
+    }
+    Ok(DbValue::Parameter(parameter.to_string()))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SqlToken {
+    Word(String),
+    Parameter(String),
+    Literal(String),
+    Symbol(char),
+}
+
+fn parse_sql_statement(db: &oxd_parser::DbBlock) -> Result<DbStatement, String> {
+    let tokens = tokenize_sql(&db.body)?;
+    let mut cursor = 0;
+    let statement = if take_word(&tokens, &mut cursor, "SELECT") {
+        expect_word(&tokens, &mut cursor, "document")?;
+        expect_word(&tokens, &mut cursor, "FROM")?;
+        let collection = take_identifier(&tokens, &mut cursor)?;
+        expect_word(&tokens, &mut cursor, "WHERE")?;
+        expect_word(&tokens, &mut cursor, "id")?;
+        expect_symbol(&tokens, &mut cursor, '=')?;
+        let id = take_db_value(&tokens, &mut cursor)?;
+        DbStatement::Find {
+            collection,
+            id,
+            variable: binding_name(db)?,
+        }
+    } else if take_word(&tokens, &mut cursor, "INSERT") {
+        require_mutable(db, "INSERT")?;
+        expect_word(&tokens, &mut cursor, "INTO")?;
+        let collection = take_identifier(&tokens, &mut cursor)?;
+        expect_symbol(&tokens, &mut cursor, '(')?;
+        expect_word(&tokens, &mut cursor, "id")?;
+        expect_symbol(&tokens, &mut cursor, ',')?;
+        expect_word(&tokens, &mut cursor, "document")?;
+        expect_symbol(&tokens, &mut cursor, ')')?;
+        expect_word(&tokens, &mut cursor, "VALUES")?;
+        expect_symbol(&tokens, &mut cursor, '(')?;
+        let id = take_db_value(&tokens, &mut cursor)?;
+        expect_symbol(&tokens, &mut cursor, ',')?;
+        let document = take_db_value(&tokens, &mut cursor)?;
+        expect_symbol(&tokens, &mut cursor, ')')?;
+        DbStatement::Insert {
+            collection,
+            id,
+            document,
+        }
+    } else if take_word(&tokens, &mut cursor, "UPDATE") {
+        require_mutable(db, "UPDATE")?;
+        let collection = take_identifier(&tokens, &mut cursor)?;
+        expect_word(&tokens, &mut cursor, "SET")?;
+        expect_word(&tokens, &mut cursor, "document")?;
+        expect_symbol(&tokens, &mut cursor, '=')?;
+        let document = take_db_value(&tokens, &mut cursor)?;
+        expect_word(&tokens, &mut cursor, "WHERE")?;
+        expect_word(&tokens, &mut cursor, "id")?;
+        expect_symbol(&tokens, &mut cursor, '=')?;
+        let id = take_db_value(&tokens, &mut cursor)?;
+        DbStatement::Update {
+            collection,
+            id,
+            document,
+        }
+    } else if take_word(&tokens, &mut cursor, "DELETE") {
+        require_mutable(db, "DELETE")?;
+        expect_word(&tokens, &mut cursor, "FROM")?;
+        let collection = take_identifier(&tokens, &mut cursor)?;
+        expect_word(&tokens, &mut cursor, "WHERE")?;
+        expect_word(&tokens, &mut cursor, "id")?;
+        expect_symbol(&tokens, &mut cursor, '=')?;
+        let id = take_db_value(&tokens, &mut cursor)?;
+        DbStatement::Delete { collection, id }
+    } else {
+        return Err(format!("Comando SQL não suportado: {:?}", db.body.trim()));
+    };
+    if tokens.get(cursor) == Some(&SqlToken::Symbol(';')) {
+        cursor += 1;
+    }
+    if cursor != tokens.len() {
+        return Err(format!(
+            "Tokens SQL inesperados após a operação: {:?}",
+            &tokens[cursor..]
+        ));
+    }
+    validate_read_count(db, std::slice::from_ref(&statement))?;
+    Ok(statement)
+}
+
+fn tokenize_sql(source: &str) -> Result<Vec<SqlToken>, String> {
+    let bytes = source.as_bytes();
+    let mut tokens = Vec::new();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index].is_ascii_whitespace() {
+            index += 1;
+            continue;
+        }
+        match bytes[index] {
+            b'(' | b')' | b',' | b'=' | b';' => {
+                tokens.push(SqlToken::Symbol(bytes[index] as char));
+                index += 1;
+            }
+            b'\'' => {
+                index += 1;
+                let mut literal = String::new();
+                let mut closed = false;
+                while index < bytes.len() {
+                    if bytes[index] == b'\'' {
+                        if bytes.get(index + 1) == Some(&b'\'') {
+                            literal.push('\'');
+                            index += 2;
+                        } else {
+                            index += 1;
+                            closed = true;
+                            break;
+                        }
+                    } else {
+                        let ch = source[index..]
+                            .chars()
+                            .next()
+                            .ok_or_else(|| "String SQL inválida".to_string())?;
+                        literal.push(ch);
+                        index += ch.len_utf8();
+                    }
+                }
+                if !closed {
+                    return Err("Literal SQL sem aspas de fechamento".to_string());
+                }
+                tokens.push(SqlToken::Literal(literal));
+            }
+            b':' => {
+                index += 1;
+                let start = index;
+                while index < bytes.len()
+                    && (bytes[index].is_ascii_alphanumeric() || bytes[index] == b'_')
+                {
+                    index += 1;
+                }
+                let parameter = &source[start..index];
+                if !is_rust_identifier(parameter) {
+                    return Err(format!("Parâmetro SQL inválido: :{parameter}"));
+                }
+                tokens.push(SqlToken::Parameter(parameter.to_string()));
+            }
+            byte if byte.is_ascii_alphabetic() || byte == b'_' => {
+                let start = index;
+                index += 1;
+                while index < bytes.len()
+                    && (bytes[index].is_ascii_alphanumeric() || bytes[index] == b'_')
+                {
+                    index += 1;
+                }
+                tokens.push(SqlToken::Word(source[start..index].to_string()));
+            }
+            _ => {
+                return Err(format!(
+                    "Caractere SQL não suportado perto de {:?}",
+                    &source[index..]
+                ))
+            }
+        }
+    }
+    Ok(tokens)
+}
+
+fn take_word(tokens: &[SqlToken], cursor: &mut usize, expected: &str) -> bool {
+    if matches!(tokens.get(*cursor), Some(SqlToken::Word(word)) if word.eq_ignore_ascii_case(expected))
+    {
+        *cursor += 1;
+        true
+    } else {
+        false
+    }
+}
+
+fn expect_word(tokens: &[SqlToken], cursor: &mut usize, expected: &str) -> Result<(), String> {
+    if take_word(tokens, cursor, expected) {
+        Ok(())
+    } else {
+        Err(format!("Esperado {expected:?} na consulta SQL"))
+    }
+}
+
+fn take_identifier(tokens: &[SqlToken], cursor: &mut usize) -> Result<String, String> {
+    let Some(SqlToken::Word(name)) = tokens.get(*cursor) else {
+        return Err("Esperado nome de coleção na consulta SQL".to_string());
+    };
+    *cursor += 1;
+    Ok(name.clone())
+}
+
+fn expect_symbol(tokens: &[SqlToken], cursor: &mut usize, expected: char) -> Result<(), String> {
+    if tokens.get(*cursor) == Some(&SqlToken::Symbol(expected)) {
+        *cursor += 1;
+        Ok(())
+    } else {
+        Err(format!("Esperado {expected:?} na consulta SQL"))
+    }
+}
+
+fn take_db_value(tokens: &[SqlToken], cursor: &mut usize) -> Result<DbValue, String> {
+    let token = tokens
+        .get(*cursor)
+        .ok_or_else(|| "Esperado valor ou parâmetro SQL".to_string())?;
+    *cursor += 1;
+    match token {
+        SqlToken::Parameter(name) => Ok(DbValue::Parameter(name.clone())),
+        SqlToken::Literal(value) => Ok(DbValue::Literal(value.clone())),
+        _ => Err("Esperado literal entre aspas ou parâmetro :nome".to_string()),
+    }
+}
+
+fn parse_nosql_statement(db: &oxd_parser::DbBlock) -> Result<DbStatement, String> {
+    let fields = parse_json_fields(&db.body)?;
+    let operation = json_field_string(&fields, "op")?;
+    let collection = json_field_string(&fields, "collection")?;
+    if collection.trim().is_empty() {
+        return Err("collection NoSQL não pode estar vazia".to_string());
+    }
+    let allowed_fields: &[&str] = match operation.as_str() {
+        "find" | "delete" => &["op", "collection", "id"],
+        "insert" | "update" => &["op", "collection", "id", "document"],
+        _ => return Err(format!("Operação NoSQL não suportada: {operation:?}")),
+    };
+    if let Some(unknown) = fields
+        .keys()
+        .find(|field| !allowed_fields.contains(&field.as_str()))
+    {
+        return Err(format!("Campo NoSQL desconhecido: {unknown}"));
+    }
+    let id = db_value_from_json(fields.get("id").ok_or("Campo JSON obrigatório: id")?)?;
+    let statement = match operation.as_str() {
+        "find" => DbStatement::Find {
+            collection,
+            id,
+            variable: binding_name(db)?,
+        },
+        "insert" => {
+            require_mutable(db, &operation.to_uppercase())?;
+            let document = db_value_from_json(
+                fields
+                    .get("document")
+                    .ok_or("Campo JSON obrigatório: document")?,
+            )?;
+            DbStatement::Insert {
+                collection,
+                id,
+                document,
+            }
+        }
+        "update" => {
+            require_mutable(db, &operation.to_uppercase())?;
+            let document = db_value_from_json(
+                fields
+                    .get("document")
+                    .ok_or("Campo JSON obrigatório: document")?,
+            )?;
+            DbStatement::Update {
+                collection,
+                id,
+                document,
+            }
+        }
+        "delete" => {
+            require_mutable(db, "DELETE")?;
+            DbStatement::Delete { collection, id }
+        }
+        other => return Err(format!("Operação NoSQL não suportada: {other:?}")),
+    };
+    validate_read_count(db, std::slice::from_ref(&statement))?;
+    Ok(statement)
+}
+
+fn parse_json_fields(source: &str) -> Result<std::collections::HashMap<String, String>, String> {
+    let bytes = source.as_bytes();
+    let mut cursor = 0;
+    skip_json_whitespace(bytes, &mut cursor);
+    expect_json_byte(bytes, &mut cursor, b'{')?;
+    let mut fields = std::collections::HashMap::new();
+    loop {
+        skip_json_whitespace(bytes, &mut cursor);
+        if bytes.get(cursor) == Some(&b'}') {
+            cursor += 1;
+            break;
+        }
+        let key = parse_json_string(source, &mut cursor)?;
+        skip_json_whitespace(bytes, &mut cursor);
+        expect_json_byte(bytes, &mut cursor, b':')?;
+        skip_json_whitespace(bytes, &mut cursor);
+        let start = cursor;
+        cursor = find_json_value_end(source, cursor)?;
+        if fields
+            .insert(key.clone(), source[start..cursor].trim().to_string())
+            .is_some()
+        {
+            return Err(format!("Campo JSON duplicado: {key}"));
+        }
+        skip_json_whitespace(bytes, &mut cursor);
+        match bytes.get(cursor) {
+            Some(b',') => {
+                cursor += 1;
+                skip_json_whitespace(bytes, &mut cursor);
+                if bytes.get(cursor) == Some(&b'}') {
+                    return Err("Vírgula final inválida em comando JSON".to_string());
+                }
+            }
+            Some(b'}') => {
+                cursor += 1;
+                break;
+            }
+            _ => return Err("Esperado , ou } no comando NoSQL JSON".to_string()),
+        }
+    }
+    skip_json_whitespace(bytes, &mut cursor);
+    if cursor != bytes.len() {
+        return Err("Conteúdo extra após o comando NoSQL JSON".to_string());
+    }
+    Ok(fields)
+}
+
+fn parse_json_string(source: &str, cursor: &mut usize) -> Result<String, String> {
+    let bytes = source.as_bytes();
+    expect_json_byte(bytes, cursor, b'"')?;
+    let mut value = String::new();
+    while *cursor < bytes.len() {
+        match bytes[*cursor] {
+            b'"' => {
+                *cursor += 1;
+                return Ok(value);
+            }
+            b'\\' => {
+                *cursor += 1;
+                let escaped = *bytes
+                    .get(*cursor)
+                    .ok_or_else(|| "Escape JSON incompleto".to_string())?;
+                *cursor += 1;
+                match escaped {
+                    b'"' => value.push('"'),
+                    b'\\' => value.push('\\'),
+                    b'/' => value.push('/'),
+                    b'b' => value.push('\u{0008}'),
+                    b'f' => value.push('\u{000c}'),
+                    b'n' => value.push('\n'),
+                    b'r' => value.push('\r'),
+                    b't' => value.push('\t'),
+                    b'u' => value.push(parse_json_unicode_escape(bytes, cursor)?),
+                    _ => return Err("Escape JSON inválido".to_string()),
+                }
+            }
+            byte if byte < 0x20 => return Err("Controle inválido em string JSON".to_string()),
+            _ => {
+                let ch = source[*cursor..]
+                    .chars()
+                    .next()
+                    .ok_or_else(|| "String JSON inválida".to_string())?;
+                value.push(ch);
+                *cursor += ch.len_utf8();
+            }
+        }
+    }
+    Err("String JSON sem aspas de fechamento".to_string())
+}
+
+fn parse_json_unicode_escape(bytes: &[u8], cursor: &mut usize) -> Result<char, String> {
+    let end = (*cursor)
+        .checked_add(4)
+        .ok_or_else(|| "Escape unicode JSON inválido".to_string())?;
+    let digits = bytes
+        .get(*cursor..end)
+        .ok_or_else(|| "Escape unicode JSON incompleto".to_string())?;
+    let hex = std::str::from_utf8(digits).map_err(|_| "Escape unicode JSON inválido")?;
+    let value = u16::from_str_radix(hex, 16).map_err(|_| "Escape unicode JSON inválido")?;
+    *cursor = end;
+    if (0xd800..=0xdbff).contains(&value) {
+        if !bytes
+            .get(*cursor..*cursor + 2)
+            .is_some_and(|separator| separator == b"\\u")
+        {
+            return Err("Par surrogate unicode JSON incompleto".to_string());
+        }
+        *cursor += 2;
+        let low_end = (*cursor)
+            .checked_add(4)
+            .ok_or_else(|| "Escape unicode JSON inválido".to_string())?;
+        let low_digits = bytes
+            .get(*cursor..low_end)
+            .ok_or_else(|| "Par surrogate unicode JSON incompleto".to_string())?;
+        let low_hex =
+            std::str::from_utf8(low_digits).map_err(|_| "Escape unicode JSON inválido")?;
+        let low = u16::from_str_radix(low_hex, 16).map_err(|_| "Escape unicode JSON inválido")?;
+        if !(0xdc00..=0xdfff).contains(&low) {
+            return Err("Par surrogate unicode JSON inválido".to_string());
+        }
+        *cursor = low_end;
+        let scalar = 0x10000 + (((value - 0xd800) as u32) << 10) + (low - 0xdc00) as u32;
+        return char::from_u32(scalar).ok_or_else(|| "Escape unicode JSON inválido".to_string());
+    }
+    if (0xdc00..=0xdfff).contains(&value) {
+        return Err("Surrogate unicode JSON sem par inicial".to_string());
+    }
+    char::from_u32(value as u32).ok_or_else(|| "Escape unicode JSON inválido".to_string())
+}
+
+fn find_json_value_end(source: &str, start: usize) -> Result<usize, String> {
+    let mut cursor = start;
+    parse_json_value(source, &mut cursor, 0)?;
+    Ok(cursor)
+}
+
+fn parse_json_value(source: &str, cursor: &mut usize, depth: usize) -> Result<(), String> {
+    if depth > 64 {
+        return Err("Comando JSON excede a profundidade máxima".to_string());
+    }
+    let bytes = source.as_bytes();
+    skip_json_whitespace(bytes, cursor);
+    match bytes.get(*cursor) {
+        Some(b'"') => {
+            parse_json_string(source, cursor)?;
+        }
+        Some(b'{') => {
+            *cursor += 1;
+            skip_json_whitespace(bytes, cursor);
+            if bytes.get(*cursor) == Some(&b'}') {
+                *cursor += 1;
+                return Ok(());
+            }
+            loop {
+                parse_json_string(source, cursor)?;
+                skip_json_whitespace(bytes, cursor);
+                expect_json_byte(bytes, cursor, b':')?;
+                parse_json_value(source, cursor, depth + 1)?;
+                skip_json_whitespace(bytes, cursor);
+                match bytes.get(*cursor) {
+                    Some(b',') => {
+                        *cursor += 1;
+                        skip_json_whitespace(bytes, cursor);
+                    }
+                    Some(b'}') => {
+                        *cursor += 1;
+                        break;
+                    }
+                    _ => return Err("Esperado , ou } em objeto JSON".to_string()),
+                }
+            }
+        }
+        Some(b'[') => {
+            *cursor += 1;
+            skip_json_whitespace(bytes, cursor);
+            if bytes.get(*cursor) == Some(&b']') {
+                *cursor += 1;
+                return Ok(());
+            }
+            loop {
+                parse_json_value(source, cursor, depth + 1)?;
+                skip_json_whitespace(bytes, cursor);
+                match bytes.get(*cursor) {
+                    Some(b',') => {
+                        *cursor += 1;
+                        skip_json_whitespace(bytes, cursor);
+                    }
+                    Some(b']') => {
+                        *cursor += 1;
+                        break;
+                    }
+                    _ => return Err("Esperado , ou ] em array JSON".to_string()),
+                }
+            }
+        }
+        Some(b't') => consume_json_literal(bytes, cursor, b"true")?,
+        Some(b'f') => consume_json_literal(bytes, cursor, b"false")?,
+        Some(b'n') => consume_json_literal(bytes, cursor, b"null")?,
+        Some(b'-' | b'0'..=b'9') => parse_json_number(bytes, cursor)?,
+        _ => return Err("Valor JSON inválido ou ausente".to_string()),
+    }
+    Ok(())
+}
+
+fn consume_json_literal(bytes: &[u8], cursor: &mut usize, literal: &[u8]) -> Result<(), String> {
+    if bytes.get(*cursor..*cursor + literal.len()) == Some(literal) {
+        *cursor += literal.len();
+        Ok(())
+    } else {
+        Err("Literal JSON inválido".to_string())
+    }
+}
+
+fn parse_json_number(bytes: &[u8], cursor: &mut usize) -> Result<(), String> {
+    let start = *cursor;
+    if bytes.get(*cursor) == Some(&b'-') {
+        *cursor += 1;
+    }
+    match bytes.get(*cursor) {
+        Some(b'0') => *cursor += 1,
+        Some(b'1'..=b'9') => {
+            *cursor += 1;
+            while bytes.get(*cursor).is_some_and(u8::is_ascii_digit) {
+                *cursor += 1;
+            }
+        }
+        _ => return Err("Número JSON inválido".to_string()),
+    }
+    if bytes.get(*cursor) == Some(&b'.') {
+        *cursor += 1;
+        let fraction_start = *cursor;
+        while bytes.get(*cursor).is_some_and(u8::is_ascii_digit) {
+            *cursor += 1;
+        }
+        if fraction_start == *cursor {
+            return Err("Fração JSON inválida".to_string());
+        }
+    }
+    if matches!(bytes.get(*cursor), Some(b'e' | b'E')) {
+        *cursor += 1;
+        if matches!(bytes.get(*cursor), Some(b'+' | b'-')) {
+            *cursor += 1;
+        }
+        let exponent_start = *cursor;
+        while bytes.get(*cursor).is_some_and(u8::is_ascii_digit) {
+            *cursor += 1;
+        }
+        if exponent_start == *cursor {
+            return Err("Expoente JSON inválido".to_string());
+        }
+    }
+    if *cursor == start {
+        Err("Número JSON inválido".to_string())
+    } else {
+        Ok(())
+    }
+}
+
+fn skip_json_whitespace(bytes: &[u8], cursor: &mut usize) {
+    while bytes.get(*cursor).is_some_and(u8::is_ascii_whitespace) {
+        *cursor += 1;
+    }
+}
+
+fn expect_json_byte(bytes: &[u8], cursor: &mut usize, expected: u8) -> Result<(), String> {
+    if bytes.get(*cursor) == Some(&expected) {
+        *cursor += 1;
+        Ok(())
+    } else {
+        Err(format!(
+            "Esperado {:?} na sintaxe NoSQL JSON",
+            expected as char
+        ))
+    }
+}
+
+fn json_field_string(
+    fields: &std::collections::HashMap<String, String>,
+    name: &str,
+) -> Result<String, String> {
+    let raw = fields
+        .get(name)
+        .ok_or_else(|| format!("Campo JSON obrigatório: {name}"))?;
+    let mut cursor = 0;
+    parse_json_string(raw, &mut cursor)
+}
+
+fn db_value_from_json(raw: &str) -> Result<DbValue, String> {
+    if raw.starts_with('"') {
+        let mut cursor = 0;
+        let value = parse_json_string(raw, &mut cursor)?;
+        if cursor != raw.len() {
+            return Err("Conteúdo extra após string NoSQL".to_string());
+        }
+        Ok(parse_parameter_or_literal(value))
+    } else {
+        Ok(DbValue::Literal(raw.to_string()))
+    }
+}
+
+fn parse_parameter_or_literal(value: String) -> DbValue {
+    if let Some(parameter) = value.strip_prefix(':') {
+        if is_rust_identifier(parameter) {
+            return DbValue::Parameter(parameter.to_string());
+        }
+    }
+    DbValue::Literal(value)
+}
+
+fn binding_name(db: &oxd_parser::DbBlock) -> Result<String, String> {
+    let variable = db.let_name.as_deref().ok_or_else(|| {
+        format!(
+            "Bloco <db id={:?}> precisa de let=\"variavel\" para retornar um documento",
+            db.id
+        )
+    })?;
+    if !is_rust_identifier(variable) {
+        return Err(format!("Nome inválido em let={variable:?}"));
+    }
+    Ok(variable.to_string())
+}
+
+fn require_mutable(db: &oxd_parser::DbBlock, operation: &str) -> Result<(), String> {
+    if db.mutable {
+        Ok(())
+    } else {
+        Err(format!(
+            "Bloco <db id={:?}> precisa do atributo mutable para executar {operation}",
+            db.id
+        ))
+    }
+}
+
+fn validate_read_count(db: &oxd_parser::DbBlock, statements: &[DbStatement]) -> Result<(), String> {
+    if statements
+        .iter()
+        .filter(|statement| matches!(statement, DbStatement::Find { .. }))
+        .count()
+        > 1
+    {
+        Err(format!(
+            "Bloco <db id={:?}> só pode conter uma leitura por causa do único atributo let",
+            db.id
+        ))
+    } else {
+        Ok(())
+    }
 }
 
 fn is_rust_identifier(value: &str) -> bool {
@@ -585,15 +1402,27 @@ const RUNTIME_SCRIPT: &str = r#"
     });
   }
 
-  function readLocal(key) {
-    const saved = localStorage.getItem(`oxidact:${key}`);
+  function storageKey(collection, id) {
+    const prefix = collection === "default" ? "" : `${collection}:`;
+    return `oxidact:${prefix}${id}`;
+  }
+  function resolveValue(value) {
+    return Object.hasOwn(value, "parameter") ? (state[value.parameter] ?? "") : value.literal;
+  }
+  function readLocal(collection, id) {
+    const saved = localStorage.getItem(storageKey(collection, id));
     if (saved === null) return "";
     try { return JSON.parse(saved); } catch { return saved; }
   }
   for (const operation of config.operations) {
     if (operation.src) continue;
     for (const statement of operation.statements) {
-      if (statement.op === "get") state[statement.variable] = readLocal(statement.key);
+      if (statement.op === "find") {
+        state[statement.variable] = readLocal(
+          statement.collection,
+          resolveValue(statement.id)
+        );
+      }
     }
   }
 
@@ -629,15 +1458,46 @@ const RUNTIME_SCRIPT: &str = r#"
           body: JSON.stringify({ id: operation.id, lang: operation.lang, params })
         });
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        const responseText = await response.text();
+        if (responseText) {
+          let result;
+          try { result = JSON.parse(responseText); } catch { result = responseText; }
+          if (operation.let) {
+            state[operation.let] =
+              result && typeof result === "object" && "document" in result
+                ? result.document
+                : result;
+          } else if (result && typeof result === "object" && !Array.isArray(result)) {
+            Object.assign(state, result);
+          }
+        }
       } else {
         for (const statement of operation.statements) {
-          if (statement.op === "get") {
-            state[statement.variable] = readLocal(statement.key);
-          } else if (statement.op === "set") {
-            if (!operation.mutable) throw new Error("A operação SET exige o atributo mutable");
-            const value = state[statement.parameter] ?? "";
-            localStorage.setItem(`oxidact:${statement.key}`, JSON.stringify(value));
-            state[statement.key] = value;
+          if (statement.op === "find") {
+            state[statement.variable] = readLocal(
+              statement.collection,
+              resolveValue(statement.id)
+            );
+          } else if (["put", "insert", "update"].includes(statement.op)) {
+            if (!operation.mutable) throw new Error("A operação de gravação exige mutable");
+            const id = resolveValue(statement.id);
+            const document = resolveValue(statement.document);
+            const key = storageKey(statement.collection, id);
+            if (statement.op === "insert" && localStorage.getItem(key) !== null) {
+              throw new Error("O documento já existe");
+            }
+            if (statement.op === "update" && localStorage.getItem(key) === null) {
+              throw new Error("O documento a atualizar não foi encontrado");
+            }
+            localStorage.setItem(
+              key,
+              JSON.stringify(document)
+            );
+          } else if (statement.op === "delete") {
+            if (!operation.mutable) throw new Error("A operação DELETE exige mutable");
+            localStorage.removeItem(
+              storageKey(statement.collection, resolveValue(statement.id))
+            );
           } else {
             throw new Error(`Operação local desconhecida: ${statement.op}`);
           }
@@ -681,18 +1541,21 @@ mod tests {
     }
 
     #[test]
-    fn remote_db_is_web_only_and_href_is_rejected() {
+    fn remote_db_uses_the_injected_rust_adapter_and_href_is_rejected() {
         let remote_db =
-            parse_oml(r#"<db lang="sql" src="https://api.example.test/users">SELECT 1</db>"#)
-                .unwrap();
+            parse_oml(r#"<db lang="sql" id="lookup" let="user" src="https://api.example.test/users">SELECT document FROM users WHERE id = :id</db>"#).unwrap();
         let generated_html = generate_html(&remote_db, None).unwrap();
         assert!(generated_html.contains("https://api.example.test/users"));
         assert!(generated_html
             .contains(r#"JSON.stringify({ id: operation.id, lang: operation.lang, params })"#));
         assert!(generated_html.contains(r#""lang":"sql""#));
-        assert!(generate_rust(&remote_db, None)
-            .unwrap_err()
-            .contains("apenas no runtime Web"));
+        let generated_rust = generate_rust(&remote_db, None).unwrap();
+        assert!(generated_rust.contains("pub fn render_with_remote"));
+        assert!(generated_rust.contains(
+            r#"execute("https://api.example.test/users", "sql", Some("lookup"), "SELECT document FROM users WHERE id = :id""#
+        ));
+        assert!(generated_rust.contains(r#"__oxd_state.get("id").cloned().unwrap_or_default()"#));
+        assert!(generated_rust.contains(r#"__oxd_state.insert("user".to_string()"#));
 
         let href_db =
             parse_oml(r#"<db lang="sql" href="https://api.example.test/users">SELECT 1</db>"#)
@@ -711,30 +1574,110 @@ mod tests {
         .unwrap();
         let generated = generate_rust(&oml, None).unwrap();
 
-        assert!(generated.contains("oxd_core::KvStore::open_default()?"));
-        assert!(generated.contains("__oxd_store.set(\"nome\", &__oxd_value_0)?;"));
+        assert!(generated.contains("oxd_core::DocumentStore::open_default()?"));
+        assert!(
+            generated.contains("__oxd_store.put(\"default\", &__oxd_id_0, &__oxd_document_0)?;")
+        );
     }
 
     #[test]
     fn declared_database_languages_share_the_same_local_backend() {
-        for language in ["kv", "sql", "nosql"] {
-            let source = format!(
-                r#"<db lang="{language}" id="load" let="name">GET name</db>
-<db lang="{language}" id="save" mutable>SET name = :name</db>"#
-            );
+        let fixtures = [
+            (
+                "kv",
+                "default",
+                "put",
+                r#"<db lang="kv" id="load" let="name">GET name</db>
+<db lang="kv" id="save" mutable>SET name = :name</db>"#,
+            ),
+            (
+                "sql",
+                "users",
+                "insert",
+                r#"<db lang="sql" id="load" let="name">SELECT document FROM users WHERE id = :id</db>
+<db lang="sql" id="save" mutable>INSERT INTO users (id, document) VALUES (:id, :name)</db>"#,
+            ),
+            (
+                "nosql",
+                "users",
+                "insert",
+                r#"<db lang="nosql" id="load" let="name">{"op":"find","collection":"users","id":":id"}</db>
+<db lang="nosql" id="save" mutable>{"op":"insert","collection":"users","id":":id","document":":name"}</db>"#,
+            ),
+        ];
+        for (language, collection, write_method, source) in fixtures {
             let oml = parse_oml(&source).unwrap();
             let generated_rust = generate_rust(&oml, None).unwrap();
             let generated_html = generate_html(&oml, None).unwrap();
 
-            assert!(generated_rust.contains("oxd_core::KvStore::open_default()?"));
-            assert!(generated_rust.contains("__oxd_store.get(\"name\")?"));
-            assert!(generated_rust.contains("__oxd_store.set(\"name\", &__oxd_value_0)?;"));
+            assert!(generated_rust.contains("oxd_core::DocumentStore::open_default()?"));
+            assert!(
+                generated_rust.contains(&format!("__oxd_store.get({collection:?}, &__oxd_id_0)?"))
+            );
+            assert!(generated_rust.contains(&format!(
+                "__oxd_store.{write_method}({collection:?}, &__oxd_id_1"
+            )));
             assert!(generated_html.contains(&format!(r#""lang":"{language}""#)));
         }
     }
 
     #[test]
-    fn local_get_returns_a_binding_in_rust_and_initializes_web_state() {
+    fn sql_and_nosql_crud_normalize_to_document_operations() {
+        let sql = parse_oml(
+            r#"
+<db lang="sql" id="find" let="doc">SELECT document FROM users WHERE id = :id</db>
+<db lang="sql" id="insert" mutable>INSERT INTO users (id, document) VALUES (:id, :doc)</db>
+<db lang="sql" id="update" mutable>UPDATE users SET document = :doc WHERE id = :id</db>
+<db lang="sql" id="delete" mutable>DELETE FROM users WHERE id = :id</db>
+"#,
+        )
+        .unwrap();
+        let generated = generate_html(&sql, None).unwrap();
+        for operation in ["find", "insert", "update", "delete"] {
+            assert!(generated.contains(&format!(r#""op":"{operation}""#)));
+        }
+        assert!(generated.contains(r#""collection":"users""#));
+        assert!(generated.contains("O documento a atualizar não foi encontrado"));
+
+        let generated_rust = generate_rust(&sql, None).unwrap();
+        assert!(generated_rust.contains("document to update was not found"));
+
+        let nosql = parse_oml(
+            r#"<db lang="nosql" id="find" let="doc">{"op":"find","collection":"users","id":":id"}</db>
+<db lang="nosql" id="write" mutable>{"op":"update","collection":"users","id":":id","document":{"name":"Nia"}}</db>"#,
+        )
+        .unwrap();
+        let generated = generate_html(&nosql, None).unwrap();
+        assert!(generated.contains(r#""op":"find""#));
+        assert!(generated.contains(r#""op":"update""#));
+        assert!(generated.contains(r#"{\"name\":\"Nia\"}"#));
+    }
+
+    #[test]
+    fn sql_and_nosql_parsers_reject_invalid_commands() {
+        let invalid_sql =
+            parse_oml(r#"<db lang="sql">SELECT * FROM users WHERE id = :id</db>"#).unwrap();
+        assert!(generate_html(&invalid_sql, None)
+            .unwrap_err()
+            .contains("SQL"));
+
+        let invalid_json =
+            parse_oml(r#"<db lang="nosql">{"op":"find","collection":"users","id":}</db>"#).unwrap();
+        assert!(generate_html(&invalid_json, None)
+            .unwrap_err()
+            .contains("JSON"));
+
+        let unicode_json = parse_oml(
+            r#"<db lang="nosql" let="doc">{"op":"find","collection":"users","id":"rocket-\uD83D\uDE80"}</db>"#,
+        )
+        .unwrap();
+        assert!(generate_html(&unicode_json, None)
+            .unwrap()
+            .contains("rocket-🚀"));
+    }
+
+    #[test]
+    fn local_find_returns_a_binding_in_rust_and_initializes_web_state() {
         let oml = parse_oml(
             r#"
 <db lang="kv" id="carregar" let="nome">GET nome</db>
@@ -746,14 +1689,14 @@ mod tests {
         let html = generate_html(&oml, None).unwrap();
 
         assert!(rust.contains(
-            "__oxd_state.insert(\"nome\".to_string(), __oxd_store.get(\"nome\")?.unwrap_or_default());"
+            "__oxd_state.insert(\"nome\".to_string(), __oxd_store.get(\"default\", &__oxd_id_0)?.unwrap_or_default());"
         ));
-        assert!(html.contains(r#"{"op":"get","key":"nome","variable":"nome"}"#));
-        assert!(html.contains("state[statement.variable] = readLocal(statement.key)"));
+        assert!(html.contains(r#"{"op":"find","collection":"default""#));
+        assert!(html.contains("state[statement.variable] = readLocal("));
     }
 
     #[test]
-    fn local_get_requires_a_let_binding() {
+    fn local_find_requires_a_let_binding() {
         let oml = parse_oml(r#"<db lang="kv" id="carregar">GET nome</db>"#).unwrap();
         assert!(generate_html(&oml, None)
             .unwrap_err()
@@ -761,11 +1704,11 @@ mod tests {
     }
 
     #[test]
-    fn rejects_local_operations_outside_supported_set_subset() {
+    fn rejects_unsupported_legacy_kv_operations() {
         let oml = parse_oml(r#"<db lang="kv" id="remover" mutable>DELETE nome</db>"#).unwrap();
         assert!(generate_rust(&oml, None)
             .unwrap_err()
-            .contains("Operação local não suportada"));
+            .contains("Operação KV inválida"));
     }
 
     #[test]

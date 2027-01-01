@@ -8,11 +8,11 @@ use std::{
 static TEMP_FILE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone)]
-pub struct KvStore {
+pub struct DocumentStore {
     directory: PathBuf,
 }
 
-impl KvStore {
+impl DocumentStore {
     pub fn open(directory: impl AsRef<Path>) -> io::Result<Self> {
         let directory = directory.as_ref().to_path_buf();
         fs::create_dir_all(&directory)?;
@@ -24,9 +24,10 @@ impl KvStore {
         Self::open(default_data_directory()?)
     }
 
-    pub fn get(&self, key: &str) -> io::Result<Option<String>> {
-        Self::validate_key(key)?;
-        let path = self.key_path(key);
+    pub fn get(&self, collection: &str, id: &str) -> io::Result<Option<String>> {
+        Self::validate_record_part("collection", collection)?;
+        Self::validate_record_part("id", id)?;
+        let path = self.record_path(collection, id);
         match fs::read_to_string(path) {
             Ok(value) => Ok(Some(value)),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -34,25 +35,16 @@ impl KvStore {
         }
     }
 
-    pub fn set(&mut self, key: &str, value: &str) -> io::Result<()> {
-        Self::validate_key(key)?;
-        let destination = self.key_path(key);
-        let sequence = TEMP_FILE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        let temporary = self
-            .directory
-            .join(format!(".tmp-{}-{sequence}", std::process::id()));
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        set_private_file_permissions(&mut options);
-        let mut file = options.open(&temporary)?;
-        if let Err(error) = file
-            .write_all(value.as_bytes())
-            .and_then(|_| file.sync_all())
-        {
-            let _ = fs::remove_file(&temporary);
-            return Err(error);
-        }
-        drop(file);
+    pub fn put(&mut self, collection: &str, id: &str, document: &str) -> io::Result<()> {
+        Self::validate_record_part("collection", collection)?;
+        Self::validate_record_part("id", id)?;
+        let destination = self.record_path(collection, id);
+        let parent = destination
+            .parent()
+            .expect("record paths always have a parent directory");
+        fs::create_dir_all(parent)?;
+        set_private_directory_permissions(parent)?;
+        let temporary = self.write_temporary(parent, document)?;
         if let Err(error) = replace_file(&temporary, &destination) {
             let _ = fs::remove_file(&temporary);
             return Err(error);
@@ -60,20 +52,73 @@ impl KvStore {
         Ok(())
     }
 
-    pub fn remove(&mut self, key: &str) -> io::Result<bool> {
-        Self::validate_key(key)?;
-        match fs::remove_file(self.key_path(key)) {
+    pub fn insert(&mut self, collection: &str, id: &str, document: &str) -> io::Result<bool> {
+        Self::validate_record_part("collection", collection)?;
+        Self::validate_record_part("id", id)?;
+        let destination = self.record_path(collection, id);
+        let parent = destination
+            .parent()
+            .expect("record paths always have a parent directory");
+        fs::create_dir_all(parent)?;
+        set_private_directory_permissions(parent)?;
+        let temporary = self.write_temporary(parent, document)?;
+        let inserted = match fs::hard_link(&temporary, &destination) {
+            Ok(()) => true,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => false,
+            Err(error) => {
+                let _ = fs::remove_file(&temporary);
+                return Err(error);
+            }
+        };
+        let _ = fs::remove_file(temporary);
+        Ok(inserted)
+    }
+
+    pub fn update(&mut self, collection: &str, id: &str, document: &str) -> io::Result<bool> {
+        Self::validate_record_part("collection", collection)?;
+        Self::validate_record_part("id", id)?;
+        match fs::metadata(self.record_path(collection, id)) {
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error),
+        }
+        self.put(collection, id, document)?;
+        Ok(true)
+    }
+
+    fn write_temporary(&self, parent: &Path, document: &str) -> io::Result<PathBuf> {
+        let sequence = TEMP_FILE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let temporary = parent.join(format!(".tmp-{}-{sequence}", std::process::id()));
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        set_private_file_permissions(&mut options);
+        let mut file = options.open(&temporary)?;
+        if let Err(error) = file
+            .write_all(document.as_bytes())
+            .and_then(|_| file.sync_all())
+        {
+            let _ = fs::remove_file(&temporary);
+            return Err(error);
+        }
+        drop(file);
+        Ok(temporary)
+    }
+
+    pub fn delete(&mut self, collection: &str, id: &str) -> io::Result<bool> {
+        Self::validate_record_part("collection", collection)?;
+        Self::validate_record_part("id", id)?;
+        match fs::remove_file(self.record_path(collection, id)) {
             Ok(()) => Ok(true),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
             Err(error) => Err(error),
         }
     }
 
-    fn validate_key(key: &str) -> io::Result<()> {
-        if key.is_empty() {
+    fn validate_record_part(name: &str, value: &str) -> io::Result<()> {
+        if value.is_empty() {
             Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "KV keys cannot be empty",
+                format!("Document {name} cannot be empty"),
             ))
         } else {
             Ok(())
@@ -84,14 +129,25 @@ impl KvStore {
         &self.directory
     }
 
-    fn key_path(&self, key: &str) -> PathBuf {
-        let mut encoded = String::with_capacity(key.len() * 2);
-        for byte in key.as_bytes() {
-            use std::fmt::Write as _;
-            write!(&mut encoded, "{byte:02x}").expect("writing to a String cannot fail");
+    fn record_path(&self, collection: &str, id: &str) -> PathBuf {
+        if collection == "default" {
+            self.directory.join(encode_record_part(id))
+        } else {
+            self.directory
+                .join("collections")
+                .join(encode_record_part(collection))
+                .join(encode_record_part(id))
         }
-        self.directory.join(encoded)
     }
+}
+
+fn encode_record_part(value: &str) -> String {
+    let mut encoded = String::with_capacity(value.len() * 2);
+    for byte in value.bytes() {
+        use std::fmt::Write as _;
+        write!(&mut encoded, "{byte:02x}").expect("writing to a String cannot fail");
+    }
+    encoded
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -198,32 +254,72 @@ mod tests {
     }
 
     #[test]
-    fn values_persist_across_store_instances_and_keys_are_path_safe() {
+    fn documents_persist_and_collections_are_isolated() {
         let directory = test_directory();
-        let mut store = KvStore::open(&directory).unwrap();
-        store.set("../profile/name", "Oxidact").unwrap();
-        store.set("../profile/name", "Oxidact updated").unwrap();
+        let mut store = DocumentStore::open(&directory).unwrap();
+        store
+            .put("../profile", "../name", "{\"name\":\"Oxidact\"}")
+            .unwrap();
+        store
+            .put("../profile", "../name", "{\"name\":\"Updated\"}")
+            .unwrap();
+        store
+            .put("other", "../name", "{\"name\":\"Other\"}")
+            .unwrap();
+        store
+            .put("default", "1:ax", "{\"name\":\"Default\"}")
+            .unwrap();
+        store
+            .put("a", "x", "{\"name\":\"Other collection\"}")
+            .unwrap();
 
-        let reopened = KvStore::open(&directory).unwrap();
+        let reopened = DocumentStore::open(&directory).unwrap();
         assert_eq!(
-            reopened.get("../profile/name").unwrap().as_deref(),
-            Some("Oxidact updated")
+            reopened.get("../profile", "../name").unwrap().as_deref(),
+            Some("{\"name\":\"Updated\"}")
         );
-        assert_eq!(reopened.get("missing").unwrap(), None);
         assert_eq!(
-            reopened.get("").unwrap_err().kind(),
+            reopened.get("other", "../name").unwrap().as_deref(),
+            Some("{\"name\":\"Other\"}")
+        );
+        assert_eq!(
+            reopened.get("default", "1:ax").unwrap().as_deref(),
+            Some("{\"name\":\"Default\"}")
+        );
+        assert_eq!(
+            reopened.get("a", "x").unwrap().as_deref(),
+            Some("{\"name\":\"Other collection\"}")
+        );
+        assert_eq!(reopened.get("other", "missing").unwrap(), None);
+        assert_eq!(
+            reopened.get("", "id").unwrap_err().kind(),
             io::ErrorKind::InvalidInput
         );
         fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]
-    fn remove_reports_whether_a_key_existed() {
+    fn delete_reports_whether_a_document_existed() {
         let directory = test_directory();
-        let mut store = KvStore::open(&directory).unwrap();
-        store.set("key", "value").unwrap();
-        assert!(store.remove("key").unwrap());
-        assert!(!store.remove("key").unwrap());
+        let mut store = DocumentStore::open(&directory).unwrap();
+        store.put("users", "1", "{\"name\":\"A\"}").unwrap();
+        assert!(store.delete("users", "1").unwrap());
+        assert!(!store.delete("users", "1").unwrap());
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn insert_and_update_preserve_crud_semantics() {
+        let directory = test_directory();
+        let mut store = DocumentStore::open(&directory).unwrap();
+        assert!(store.insert("users", "1", "{\"name\":\"A\"}").unwrap());
+        assert!(!store.insert("users", "1", "{\"name\":\"B\"}").unwrap());
+        assert!(!store.update("users", "missing", "{}").unwrap());
+        assert!(store.update("users", "1", "{\"name\":\"B\"}").unwrap());
+        assert_eq!(
+            store.get("users", "1").unwrap().as_deref(),
+            Some("{\"name\":\"B\"}")
+        );
         fs::remove_dir_all(directory).unwrap();
     }
 }
