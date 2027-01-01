@@ -1,6 +1,6 @@
 mod storage;
 
-pub use storage::DocumentStore;
+pub use storage::{DocumentStore, DocumentTransaction};
 
 pub trait RemoteDatabase {
     fn execute(

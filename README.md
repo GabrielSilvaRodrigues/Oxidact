@@ -13,12 +13,26 @@ Open the address printed by the CLI. By default, the runtime binds to
 it. Binding to a non-loopback address exposes the preview to that network and
 should only be used on trusted networks. The development server handles up to
 eight requests concurrently and applies 10-second socket timeouts; it is not a
-production server. Form inputs update `{name}` bindings; local `<db>` blocks
+production server and does not provide TLS. For deployment, put it behind a
+maintained TLS reverse proxy and keep the Oxidact listener on loopback or a
+private network. The preview bounds request lines and headers, rejects request
+bodies and transfer encodings, supports `HEAD`, and sends basic browser security
+headers. Form inputs update `{name}` bindings; local `<db>` blocks
 are translated to document operations stored in browser `localStorage`.
 `lang` (`kv`, `sql`, or `nosql`) selects the input syntax, not the storage
 engine. Remote blocks with `src` send `POST` requests containing
 `{"id":"...","lang":"...","params":{...}}` so the endpoint can use the intent,
 and require the endpoint to allow browser CORS requests.
+
+Example deployment behind Caddy (which manages HTTPS certificates):
+
+```sh
+# Terminal 1
+OXIDACT_ADDR=127.0.0.1:8080 target/release/oxd-cli run example/index.oml example/tema.oss
+
+# Terminal 2
+caddy reverse-proxy --from oxidact.example.com --to 127.0.0.1:8080
+```
 
 To print generated Rust instead:
 
@@ -71,7 +85,12 @@ before calling `render()`. `render_with_params` accepts the input values needed
 by database statements; `render()` supplies no parameters. The Web runtime
 continues to use browser `localStorage`.
 Storage replacement uses a same-directory rename so a failed update leaves the
-prior value intact.
+prior value intact. Operations inside one local `<db>` block run through
+`DocumentStore::transaction`; staged changes are visible to later statements
+and are discarded if the block fails. Advisory file locks serialize access
+across store instances and processes. A durable transaction journal replays a
+committed block after a process interruption; storage guarantees still depend
+on the filesystem honoring file and directory synchronization.
 Generated Rust currently provides persistence and template/style data only; it
 does not render a native desktop or mobile UI. The `run` command is a browser
 preview, not a WebView-based mobile/desktop runtime.

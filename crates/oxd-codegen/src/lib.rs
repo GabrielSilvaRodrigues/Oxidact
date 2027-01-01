@@ -38,7 +38,7 @@ pub fn generate_rust(oml: &OmlFile, theme: Option<&OssSheet>) -> Result<String, 
         .iter()
         .any(|(_, statements)| !statements.is_empty());
     if has_local_operations {
-        out.push_str("    let mut __oxd_store = oxd_core::DocumentStore::open_default()?;\n");
+        out.push_str("    let __oxd_store = oxd_core::DocumentStore::open_default()?;\n");
     }
     let mut operation_index = 0;
     let mut remote_index = 0;
@@ -50,9 +50,15 @@ pub fn generate_rust(oml: &OmlFile, theme: Option<&OssSheet>) -> Result<String, 
             .iter()
             .find(|(operation, _)| std::ptr::eq(*operation, db))
         {
+            if !statements.is_empty() {
+                out.push_str("    __oxd_store.transaction(|__oxd_tx| {\n");
+            }
             for statement in statements {
                 statement.append_rust(&mut out, operation_index);
                 operation_index += 1;
+            }
+            if !statements.is_empty() {
+                out.push_str("        Ok(())\n    })?;\n");
             }
         }
     }
@@ -594,7 +600,7 @@ impl DbStatement {
                     id.rust_expression()
                 ));
                 out.push_str(&format!(
-                    "    __oxd_state.insert({variable:?}.to_string(), __oxd_store.get({collection:?}, &__oxd_id_{index})?.unwrap_or_default());\n"
+                    "    __oxd_state.insert({variable:?}.to_string(), __oxd_tx.get({collection:?}, &__oxd_id_{index})?.unwrap_or_default());\n"
                 ));
             }
             Self::Put {
@@ -611,7 +617,7 @@ impl DbStatement {
                     document.rust_expression()
                 ));
                 out.push_str(&format!(
-                    "    __oxd_store.put({collection:?}, &__oxd_id_{index}, &__oxd_document_{index})?;\n"
+                    "    __oxd_tx.put({collection:?}, &__oxd_id_{index}, &__oxd_document_{index})?;\n"
                 ));
             }
             Self::Insert {
@@ -628,7 +634,7 @@ impl DbStatement {
                     document.rust_expression()
                 ));
                 out.push_str(&format!(
-                    "    if !__oxd_store.insert({collection:?}, &__oxd_id_{index}, &__oxd_document_{index})? {{ return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, \"document already exists\")); }}\n"
+                    "    if !__oxd_tx.insert({collection:?}, &__oxd_id_{index}, &__oxd_document_{index})? {{ return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, \"document already exists\")); }}\n"
                 ));
             }
             Self::Update {
@@ -645,7 +651,7 @@ impl DbStatement {
                     document.rust_expression()
                 ));
                 out.push_str(&format!(
-                    "    if !__oxd_store.update({collection:?}, &__oxd_id_{index}, &__oxd_document_{index})? {{ return Err(std::io::Error::new(std::io::ErrorKind::NotFound, \"document to update was not found\")); }}\n"
+                    "    if !__oxd_tx.update({collection:?}, &__oxd_id_{index}, &__oxd_document_{index})? {{ return Err(std::io::Error::new(std::io::ErrorKind::NotFound, \"document to update was not found\")); }}\n"
                 ));
             }
             Self::Delete { collection, id } => {
@@ -654,7 +660,7 @@ impl DbStatement {
                     id.rust_expression()
                 ));
                 out.push_str(&format!(
-                    "    __oxd_store.delete({collection:?}, &__oxd_id_{index})?;\n"
+                    "    __oxd_tx.delete({collection:?}, &__oxd_id_{index})?;\n"
                 ));
             }
         }
@@ -1575,9 +1581,8 @@ mod tests {
         let generated = generate_rust(&oml, None).unwrap();
 
         assert!(generated.contains("oxd_core::DocumentStore::open_default()?"));
-        assert!(
-            generated.contains("__oxd_store.put(\"default\", &__oxd_id_0, &__oxd_document_0)?;")
-        );
+        assert!(generated.contains("__oxd_store.transaction(|__oxd_tx| {"));
+        assert!(generated.contains("__oxd_tx.put(\"default\", &__oxd_id_0, &__oxd_document_0)?;"));
     }
 
     #[test]
@@ -1611,11 +1616,9 @@ mod tests {
             let generated_html = generate_html(&oml, None).unwrap();
 
             assert!(generated_rust.contains("oxd_core::DocumentStore::open_default()?"));
-            assert!(
-                generated_rust.contains(&format!("__oxd_store.get({collection:?}, &__oxd_id_0)?"))
-            );
+            assert!(generated_rust.contains(&format!("__oxd_tx.get({collection:?}, &__oxd_id_0)?")));
             assert!(generated_rust.contains(&format!(
-                "__oxd_store.{write_method}({collection:?}, &__oxd_id_1"
+                "__oxd_tx.{write_method}({collection:?}, &__oxd_id_1"
             )));
             assert!(generated_html.contains(&format!(r#""lang":"{language}""#)));
         }
@@ -1689,7 +1692,7 @@ mod tests {
         let html = generate_html(&oml, None).unwrap();
 
         assert!(rust.contains(
-            "__oxd_state.insert(\"nome\".to_string(), __oxd_store.get(\"default\", &__oxd_id_0)?.unwrap_or_default());"
+            "__oxd_state.insert(\"nome\".to_string(), __oxd_tx.get(\"default\", &__oxd_id_0)?.unwrap_or_default());"
         ));
         assert!(html.contains(r#"{"op":"find","collection":"default""#));
         assert!(html.contains("state[statement.variable] = readLocal("));
