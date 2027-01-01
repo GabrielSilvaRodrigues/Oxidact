@@ -84,6 +84,15 @@ Android hosts must set `OXIDACT_DATA_DIR` to the app-private files directory
 before calling `render()`. `render_with_params` accepts the input values needed
 by database statements; `render()` supplies no parameters. The Web runtime
 continues to use browser `localStorage`.
+
+The `oxd-http` workspace crate provides an HTTPS-capable implementation of
+`RemoteDatabase`. Add it to the host application with
+`oxd-http = { path = "crates/oxd-http" }`, then pass an
+`oxd_http::HttpRemoteDatabase` to generated `render_with_remote` code. It sends
+the Web protocol JSON (`id`, `lang`, and `params`) as a POST request, uses the
+bundled Mozilla root certificates, has a 10-second default timeout, rejects
+redirects, and limits request and response bodies to 1 MiB and 8 MiB. HTTP is
+accepted for local development; use HTTPS for deployed services.
 Storage replacement uses a same-directory rename so a failed update leaves the
 prior value intact. Operations inside one local `<db>` block run through
 `DocumentStore::transaction`; staged changes are visible to later statements

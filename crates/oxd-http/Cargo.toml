@@ -1,0 +1,8 @@
+[package]
+name = "oxd-http"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+oxd-core = { path = "../oxd-core" }
+ureq = { version = "3.6.1", default-features = false, features = ["rustls"] }

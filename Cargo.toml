@@ -7,4 +7,5 @@ members = [
     "crates/oxd-std",
     "crates/oxd-codegen",
     "crates/oxd-cli",
+    "crates/oxd-http",
 ]
